@@ -36,9 +36,9 @@ struct Options {
 }
 
 #[derive(Clone)]
-struct EntryInfo {
-    id: gix::ObjectId,
-    mode: gix::index::entry::Mode,
+pub(crate) struct EntryInfo {
+    pub(crate) id: gix::ObjectId,
+    pub(crate) mode: gix::index::entry::Mode,
 }
 
 pub fn run(args: Vec<OsString>, mode: Mode) -> Result<()> {
@@ -472,7 +472,7 @@ fn worktree_clean(repo: &gix::Repository, full_path: &Path, entry: &EntryInfo) -
     worktree_matches(repo, full_path, entry)
 }
 
-fn remove_worktree_path(full_path: &Path, head_entry: Option<&EntryInfo>) -> Result<()> {
+pub(crate) fn remove_worktree_path(full_path: &Path, head_entry: Option<&EntryInfo>) -> Result<()> {
     let metadata = match full_path.symlink_metadata() {
         Ok(m) => m,
         Err(_) => return Ok(()),
@@ -490,7 +490,7 @@ fn remove_worktree_path(full_path: &Path, head_entry: Option<&EntryInfo>) -> Res
     Ok(())
 }
 
-fn write_worktree_entry(
+pub(crate) fn write_worktree_entry(
     repo: &gix::Repository,
     full_path: &Path,
     entry: &EntryInfo,
@@ -551,7 +551,7 @@ fn write_worktree_entry(
     Ok(())
 }
 
-fn prune_empty_parents(workdir: &Path, mut parent: Option<&Path>) {
+pub(crate) fn prune_empty_parents(workdir: &Path, mut parent: Option<&Path>) {
     while let Some(dir) = parent {
         if dir == workdir {
             break;

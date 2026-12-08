@@ -916,3 +916,101 @@ fn show_matches_git() {
         &repo.rgit_out(&["show", "HEAD"]),
     );
 }
+
+fn reset_fixture(repo: &TestRepo) {
+    repo.write("a.txt", "one\n");
+    repo.write("b.txt", "bee\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "first"]);
+    repo.write("a.txt", "two\n");
+    repo.write("c.txt", "see\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "second"]);
+}
+
+#[test]
+fn reset_soft_mixed_hard_match_git() {
+    let pair = Pair::new();
+    pair.both(reset_fixture);
+
+    // --soft HEAD~1: HEAD moves, index/worktree keep the second commit's state.
+    pair.both(|repo| assert_success("setup dirty", &{
+        repo.write("a.txt", "dirty\n");
+        repo.try_git(&["add", "a.txt"])
+    }));
+    let git_out = pair.git.git_out(&["reset", "--soft", "HEAD~1"]);
+    let rgit_out = pair.rgit.rgit_out(&["reset", "--soft", "HEAD~1"]);
+    assert_same("rgit reset --soft stdout", &git_out, &rgit_out);
+    pair.assert_parity("HEAD after soft reset", &["rev-parse", "HEAD"]);
+    pair.assert_parity("status after soft reset", &["status", "--porcelain"]);
+
+    // --mixed (default) back to HEAD (=first commit): index resets, the
+    // worktree edit remains unstaged and is reported.
+    let git_out = pair.git.git_out(&["reset", "HEAD"]);
+    let rgit_out = pair.rgit.rgit_out(&["reset", "HEAD"]);
+    assert_same("rgit reset mixed stdout", &git_out, &rgit_out);
+    pair.assert_parity("status after mixed reset", &["status", "--porcelain"]);
+    pair.assert_parity("index after mixed reset", &["ls-files", "-s"]);
+
+    // --hard HEAD~1... HEAD is already first commit; reset --hard to it
+    // discards the dirty edit but keeps untracked files.
+    pair.both(|repo| {
+        repo.write("untracked.txt", "keep me\n");
+        repo.write("b.txt", "modified\n");
+    });
+    let git_out = pair.git.git_out(&["reset", "--hard", "HEAD"]);
+    let rgit_out = pair.rgit.rgit_out(&["reset", "--hard", "HEAD"]);
+    assert_same("rgit reset --hard stdout", &git_out, &rgit_out);
+    pair.assert_parity("status after hard reset", &["status", "--porcelain"]);
+    assert_same("b.txt restored (rgit)", "bee\n", &pair.rgit.read("b.txt"));
+    assert_same("untracked preserved (rgit)", "keep me\n", &pair.rgit.read("untracked.txt"));
+}
+
+#[test]
+fn reset_paths_match_git() {
+    let pair = Pair::new();
+    pair.both(reset_fixture);
+    pair.both(|repo| {
+        repo.write("a.txt", "staged change\n");
+        repo.git_ok(&["add", "a.txt"]);
+        repo.write("b.txt", "another staged\n");
+        repo.git_ok(&["add", "b.txt"]);
+    });
+
+    // Unstage only a.txt.
+    let git_out = pair.git.git_out(&["reset", "--", "a.txt"]);
+    let rgit_out = pair.rgit.rgit_out(&["reset", "--", "a.txt"]);
+    assert_same("rgit reset -- a.txt stdout", &git_out, &rgit_out);
+    pair.assert_parity("status after pathspec reset", &["status", "--porcelain"]);
+    pair.assert_parity("index after pathspec reset", &["ls-files", "-s"]);
+
+    // --hard with paths is refused by git itself ("Cannot do hard reset
+    // with paths"); rgit refuses too. Restoring worktree content from the
+    // tree is `checkout -- <path>`'s job, not reset's.
+    pair.both(|repo| repo.write("b.txt", "worktree mess\n"));
+    assert_failure(
+        "git reset --hard HEAD -- b.txt",
+        &pair.git.try_git(&["reset", "--hard", "HEAD", "--", "b.txt"]),
+    );
+    let refused = pair.rgit.try_rgit(&["reset", "--hard", "HEAD", "--", "b.txt"]);
+    assert_failure("rgit reset --hard HEAD -- b.txt", &refused);
+    assert!(
+        common::stderr(&refused).contains("Cannot do hard reset with paths"),
+        "unexpected refusal: {}",
+        common::stderr(&refused)
+    );
+    assert_same("b.txt untouched (rgit)", "worktree mess\n", &pair.rgit.read("b.txt"));
+
+    // Mixed reset with an explicit tree-ish and pathspec only touches the
+    // named entry; HEAD does not move.
+    let git_out = pair.git.git_out(&["reset", "HEAD", "--", "b.txt"]);
+    let rgit_out = pair.rgit.rgit_out(&["reset", "HEAD", "--", "b.txt"]);
+    assert_same("rgit reset HEAD -- b.txt stdout", &git_out, &rgit_out);
+    pair.assert_parity("status after mixed tree+path reset", &["status", "--porcelain"]);
+
+    // --soft with paths is an error in both.
+    assert_failure(
+        "rgit reset --soft -- a.txt",
+        &pair.rgit.try_rgit(&["reset", "--soft", "--", "a.txt"]),
+    );
+}

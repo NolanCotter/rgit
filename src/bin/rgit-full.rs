@@ -28,6 +28,8 @@ mod log;
 mod network;
 #[path = "../repo_safety.rs"]
 mod repo_safety;
+#[path = "../reset.rs"]
+mod reset;
 #[path = "../show.rs"]
 mod show;
 #[path = "../rm_mv.rs"]

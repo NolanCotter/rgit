@@ -61,6 +61,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "show [--stat|--name-only|--name-status] [<rev>] [-- <path>...]",
         "Show a commit, tag, tree, or blob",
     ),
+    (
+        "reset",
+        "reset [--soft|--mixed|--hard] [-q] [<tree-ish>] [-- <path>...]",
+        "Reset HEAD and index/worktree to a tree-ish",
+    ),
 ];
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -90,6 +95,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "mv" => crate::rm_mv::run_mv(rest),
         "diff" => crate::diff::run(rest),
         "show" => crate::show::run(rest),
+        "reset" => crate::reset::run(rest),
         "help" => help(rest),
         "--help" | "-h" => {
             print_usage();
