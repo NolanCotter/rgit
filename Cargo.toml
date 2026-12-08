@@ -1,0 +1,27 @@
+[package]
+name = "rgit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-2.0-only"
+description = "Rust-native Git-compatible version control focused on small fast commits"
+
+[dependencies]
+anyhow = "1.0"
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "index", "excludes", "attributes", "status"] }
+gix-index = "=0.59.0"
+gix-object = "=0.67.0"
+gix-hash = "=0.29.0"
+gix-zlib = "=0.4.1"
+gix-fs = "=1.0.0"
+bstr = "=1.13.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
