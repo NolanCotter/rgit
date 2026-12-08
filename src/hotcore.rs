@@ -973,16 +973,24 @@ pub fn write_object_pack_tmp(
     blobs: &[PreparedBlob],
     tag: &str,
 ) -> Result<PackTmp, String> {
-    let mut blobs = blobs.to_vec();
-    blobs.sort_by_key(|blob| blob.id);
-    blobs.dedup_by(|a, b| a.id == b.id);
+    // Sort object indices instead of cloning every prepared blob; each
+    // clone would allocate a fresh compressed buffer.
+    let mut order: Vec<usize> = (0..blobs.len()).collect();
+    order.sort_by_key(|&i| blobs[i].id);
+    order.dedup_by(|a, b| blobs[*a].id == blobs[*b].id);
 
-    let mut pack = Vec::new();
+    let capacity: usize = order
+        .iter()
+        .map(|&i| blobs[i].compressed.len() + 16)
+        .sum::<usize>()
+        + 32;
+    let mut pack = Vec::with_capacity(capacity);
     pack.extend_from_slice(b"PACK");
     pack.extend_from_slice(&2u32.to_be_bytes());
-    pack.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
-    let mut meta = Vec::with_capacity(blobs.len());
-    for blob in &blobs {
+    pack.extend_from_slice(&(order.len() as u32).to_be_bytes());
+    let mut meta = Vec::with_capacity(order.len());
+    for &i in &order {
+        let blob = &blobs[i];
         let offset = pack.len() as u64;
         pack_object_header(blob.kind, blob.size, &mut pack);
         pack.extend_from_slice(&blob.compressed);

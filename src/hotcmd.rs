@@ -466,11 +466,6 @@ fn scan_paths_dir(
     Ok(())
 }
 
-enum FusedJob {
-    Dir { rel: Vec<u8>, abs: PathBuf },
-    Files(Vec<UnstatedCandidate>),
-}
-
 enum FusedAbort {
     Fallback,
     Io(String),
@@ -478,67 +473,83 @@ enum FusedAbort {
 
 type FusedResult = Result<Vec<(IndexEntry, PreparedBlob)>, FusedAbort>;
 
-fn prepare_files_into(
-    cands: &[UnstatedCandidate],
-    scratch: &mut Vec<u8>,
-    out: &mut Vec<(IndexEntry, PreparedBlob)>,
-) -> Result<(), FusedAbort> {
-    for cand in cands {
-        if cand
-            .rel
-            .split(|byte| *byte == b'/')
-            .any(|component| component == b".gitattributes" || component == b".gitignore")
-        {
-            return Err(FusedAbort::Fallback);
+fn fused_scan_loop(state: &FusedState) -> Result<(), FusedAbort> {
+    loop {
+        let index = state.next.fetch_add(1, AtomicOrdering::Relaxed);
+        if index >= state.scan_jobs.len() {
+            break;
         }
-    }
-    for cand in cands {
-        match prepare_unstated(cand, scratch) {
-            Ok((md, blob)) => {
-                let entry = IndexEntry::from_metadata_owned(cand.rel.clone(), blob.id, &md);
-                out.push((entry, blob));
-            }
-            Err(_) => return Err(FusedAbort::Fallback),
+        let (slot, rel, abs) = &state.scan_jobs[index];
+        let mut cands: Vec<UnstatedCandidate> = Vec::new();
+        scan_paths_dir(abs, rel, &mut cands).map_err(FusedAbort::Io)?;
+        // SAFETY: each fetch_add index is unique, so this slot write is
+        // the only one for this job in phase 1.
+        unsafe {
+            *state.slots[*slot].get() = cands;
         }
     }
     Ok(())
 }
 
-struct FusedState {
-    jobs: Vec<FusedJob>,
-    next: AtomicUsize,
-}
-
-fn fused_worker(state: &FusedState) -> FusedResult {
+fn fused_prep_loop(state: &FusedState, prefix: &[usize]) -> FusedResult {
     let mut scratch = Vec::new();
     let mut out: Vec<(IndexEntry, PreparedBlob)> = Vec::new();
+    let total = prefix.last().copied().unwrap_or(0);
     loop {
-        let index = state.next.fetch_add(1, AtomicOrdering::Relaxed);
-        if index >= state.jobs.len() {
+        let start = state.next.fetch_add(16, AtomicOrdering::Relaxed);
+        if start >= total {
             break;
         }
-        match &state.jobs[index] {
-            FusedJob::Dir { rel, abs } => {
-                let mut cands: Vec<UnstatedCandidate> = Vec::new();
-                scan_paths_dir(abs, rel, &mut cands).map_err(FusedAbort::Io)?;
-                prepare_files_into(&cands, &mut scratch, &mut out)?;
-            }
-            FusedJob::Files(cands) => {
-                prepare_files_into(cands, &mut scratch, &mut out)?;
+        let end = (start + 16).min(total);
+        for global in start..end {
+            let dir = prefix.partition_point(|&o| o <= global) - 1;
+            // SAFETY: slots are fully written and joined before phase 2;
+            // concurrent reads of distinct candidates are safe.
+            let slot = unsafe { &*state.slots[dir].get() };
+            let cand = &slot[global - prefix[dir]];
+            match prepare_unstated(cand, &mut scratch) {
+                Ok((md, blob)) => {
+                    let entry = IndexEntry::from_metadata_owned(cand.rel.clone(), blob.id, &md);
+                    out.push((entry, blob));
+                }
+                Err(_) => return Err(FusedAbort::Fallback),
             }
         }
     }
     Ok(out)
 }
 
-struct FusedWorkerBox<'a> {
+struct FusedState {
+    scan_jobs: Vec<(usize, Vec<u8>, PathBuf)>,
+    slots: Box<[std::cell::UnsafeCell<Vec<UnstatedCandidate>>]>,
+    next: AtomicUsize,
+}
+
+// SAFETY: phase-1 workers write disjoint slots via fetch_add indices;
+// phase 2 reads slots only after pthread_join establishes happens-before,
+// and the prefix slice is immutable while prep workers run.
+unsafe impl Sync for FusedState {}
+
+struct ScanWorkerBox<'a> {
     state: &'a FusedState,
+    result: Option<Result<(), FusedAbort>>,
+}
+
+extern "C" fn scan_trampoline(ptr: *mut c_void) -> *mut c_void {
+    let job = unsafe { &mut *ptr.cast::<ScanWorkerBox>() };
+    job.result = Some(fused_scan_loop(job.state));
+    ptr
+}
+
+struct PrepWorkerBox<'a> {
+    state: &'a FusedState,
+    prefix: &'a [usize],
     result: Option<FusedResult>,
 }
 
-extern "C" fn fused_trampoline(ptr: *mut c_void) -> *mut c_void {
-    let job = unsafe { &mut *ptr.cast::<FusedWorkerBox>() };
-    job.result = Some(fused_worker(job.state));
+extern "C" fn prep_trampoline(ptr: *mut c_void) -> *mut c_void {
+    let job = unsafe { &mut *ptr.cast::<PrepWorkerBox>() };
+    job.result = Some(fused_prep_loop(job.state, job.prefix));
     ptr
 }
 
@@ -548,11 +559,15 @@ extern "C" fn fused_trampoline(ptr: *mut c_void) -> *mut c_void {
 /// literal command loop must own (control files anywhere in the tree, or
 /// any preparation failure); nothing is published on that path.
 fn prepare_root_fused(root: &Path) -> Result<Option<Vec<(IndexEntry, PreparedBlob)>>, String> {
+    // Partition the top level, then scan each subtree in parallel into
+    // per-directory candidate slots. Preparation then grabs 16-file
+    // chunks from the flattened candidate list, so no worker sits idle
+    // at the tail while one large directory finishes.
     let entries = fs::read_dir(root)
         .map_err(|err| format!("read directory {}: {err}", root.display()))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("read directory {}: {err}", root.display()))?;
-    let mut jobs: Vec<FusedJob> = Vec::new();
+    let mut dirs: Vec<(Vec<u8>, PathBuf)> = Vec::new();
     let mut top_files: Vec<UnstatedCandidate> = Vec::new();
     for entry in entries {
         let rel = os_bytes(&entry.file_name());
@@ -567,41 +582,100 @@ fn prepare_root_fused(root: &Path) -> Result<Option<Vec<(IndexEntry, PreparedBlo
             .file_type()
             .map_err(|err| format!("file type {}: {err}", abs.display()))?;
         match classify_entry(&abs, kind)? {
-            Some(EntryKind::Dir) => jobs.push(FusedJob::Dir { rel, abs }),
+            Some(EntryKind::Dir) => dirs.push((rel, abs)),
             Some(EntryKind::File { symlink }) => {
                 top_files.push(UnstatedCandidate { rel, abs, symlink });
             }
             None => {}
         }
     }
-    if !top_files.is_empty() {
-        jobs.push(FusedJob::Files(top_files));
-    }
-    if jobs.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
+    let mut slot_vecs: Vec<Vec<UnstatedCandidate>> = Vec::with_capacity(dirs.len() + 1);
+    slot_vecs.push(top_files);
+    slot_vecs.resize_with(dirs.len() + 1, Vec::new);
+    let slots: Box<[std::cell::UnsafeCell<Vec<UnstatedCandidate>>]> = slot_vecs
+        .into_iter()
+        .map(std::cell::UnsafeCell::new)
+        .collect();
+    let scan_jobs: Vec<(usize, Vec<u8>, PathBuf)> = dirs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (rel, abs))| (i + 1, rel, abs))
+        .collect();
     let state = FusedState {
-        jobs,
+        scan_jobs,
+        slots,
         next: AtomicUsize::new(0),
     };
-    let mut all: Vec<(IndexEntry, PreparedBlob)> = Vec::new();
-    let workers = worker_count().min(state.jobs.len());
-    if workers <= 1 {
-        match fused_worker(&state) {
-            Ok(mut items) => all.append(&mut items),
+    let workers = worker_count();
+    // Phase 1: parallel scan into slots.
+    if workers <= 1 || state.scan_jobs.is_empty() {
+        match fused_scan_loop(&state) {
+            Ok(()) => {}
             Err(FusedAbort::Fallback) => return Ok(None),
             Err(FusedAbort::Io(err)) => return Err(err),
         }
     } else {
-        let boxes: Vec<Box<FusedWorkerBox>> = (0..workers)
+        let boxes: Vec<Box<ScanWorkerBox>> = (0..workers.min(state.scan_jobs.len()))
             .map(|_| {
-                Box::new(FusedWorkerBox {
+                Box::new(ScanWorkerBox {
                     state: &state,
                     result: None,
                 })
             })
             .collect();
-        for job in run_pthread_boxes(boxes, fused_trampoline)? {
+        for job in run_pthread_boxes(boxes, scan_trampoline)? {
+            match job.result {
+                Some(Ok(())) => {}
+                Some(Err(FusedAbort::Fallback)) => return Ok(None),
+                Some(Err(FusedAbort::Io(err))) => return Err(err),
+                None => return Err("parallel scan worker did not finish".to_owned()),
+            }
+        }
+    }
+    // Control files anywhere in the tree belong to the literal loop.
+    for slot in state.slots.iter() {
+        let cands = unsafe { &*slot.get() };
+        for cand in cands {
+            if cand
+                .rel
+                .split(|byte| *byte == b'/')
+                .any(|component| component == b".gitattributes" || component == b".gitignore")
+            {
+                return Ok(None);
+            }
+        }
+    }
+    // Flattened candidate offsets for the prepare phase.
+    let mut prefix: Vec<usize> = vec![0];
+    for slot in state.slots.iter() {
+        let len = unsafe { &*slot.get() }.len();
+        let next = prefix.last().copied().unwrap_or(0) + len;
+        prefix.push(next);
+    }
+    let total = prefix.last().copied().unwrap_or(0);
+    if total == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    state.next.store(0, AtomicOrdering::Relaxed);
+    let mut all: Vec<(IndexEntry, PreparedBlob)> = Vec::new();
+    let prep_workers = workers.min(total.div_ceil(16));
+    if prep_workers <= 1 {
+        match fused_prep_loop(&state, &prefix) {
+            Ok(mut items) => all.append(&mut items),
+            Err(FusedAbort::Fallback) => return Ok(None),
+            Err(FusedAbort::Io(err)) => return Err(err),
+        }
+    } else {
+        let boxes: Vec<Box<PrepWorkerBox>> = (0..prep_workers)
+            .map(|_| {
+                Box::new(PrepWorkerBox {
+                    state: &state,
+                    prefix: &prefix,
+                    result: None,
+                })
+            })
+            .collect();
+        for job in run_pthread_boxes(boxes, prep_trampoline)? {
             match job.result {
                 Some(Ok(mut items)) => all.append(&mut items),
                 Some(Err(FusedAbort::Fallback)) => return Ok(None),

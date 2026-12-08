@@ -57,12 +57,12 @@ with care, ratios are the point), medians of 5 runs, release builds:
 
 | workload | git | rgit | ratio |
 |---|---:|---:|---:|
-| add+commit, 2,000 files in 20 dirs | ~900 ms | ~30 ms | ~30× |
-| add+commit ×100, one file each (batch mode) | ~2,300–3,700 ms | ~20–34 ms | ~110× |
-| binary size | 4,066,232 B (`/usr/bin/git`) | 458,272 B | 8.9× smaller |
+| add+commit, 2,000 files in 20 dirs | ~900–1,400 ms | ~19–38 ms | ~35–40× |
+| add+commit ×100, one file each (batch mode) | ~2,100–2,500 ms | ~17–21 ms | ~110–140× |
+| binary size | 4,066,232 B (`/usr/bin/git`) | 464,184 B | 8.8× smaller |
 
 With `opt-level = "z"` instead of the default `3`, the hot binary drops
-to 399,704 B (10.2× smaller than git) at roughly 10% speed cost — one
+to 403,616 B (10.1× smaller than git) at roughly 10% speed cost — one
 line in `Cargo.toml` flips the trade-off.
 
 `scripts/bench.sh` reproduces these numbers (git runs one process per
