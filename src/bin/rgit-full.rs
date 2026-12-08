@@ -1,5 +1,9 @@
 #[path = "../add.rs"]
 mod add;
+#[path = "../branch.rs"]
+mod branch;
+#[path = "../checkout.rs"]
+mod checkout;
 #[path = "../cli.rs"]
 mod cli;
 #[path = "../commit.rs"]
@@ -18,6 +22,8 @@ mod log;
 mod network;
 #[path = "../repo_safety.rs"]
 mod repo_safety;
+#[path = "../revparse.rs"]
+mod revparse;
 #[path = "../status.rs"]
 mod status;
 #[path = "../tree.rs"]

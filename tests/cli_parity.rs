@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{Pair, TestRepo, assert_same, assert_success};
+use common::{Pair, TestRepo, assert_failure, assert_same, assert_success};
 
 fn batch_command(script: &mut Vec<u8>, words: &[&str]) {
     for word in words {
@@ -376,4 +376,244 @@ fn status_output_matches_git() {
         &repo.git_out(&["status"]),
         &repo.rgit_out(&["status"]),
     );
+}
+
+#[test]
+fn rev_parse_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "a\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "first"]);
+    repo.write("b.txt", "b\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "second"]);
+
+    for args in [
+        &["rev-parse", "HEAD"][..],
+        &["rev-parse", "HEAD^"],
+        &["rev-parse", "HEAD~1"],
+        &["rev-parse", "--verify", "HEAD"],
+        &["rev-parse", "--short", "HEAD"],
+        &["rev-parse", "--short=12", "HEAD"],
+        &["rev-parse", "HEAD^{tree}"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    // Unborn HEAD: git echoes the literal name to stdout and fails; rgit matches.
+    let fresh = TestRepo::new();
+    fresh.git_ok(&["init"]);
+    let git_unborn = fresh.try_git(&["rev-parse", "HEAD"]);
+    let rgit_unborn = fresh.try_rgit(&["rev-parse", "HEAD"]);
+    assert_failure("git rev-parse HEAD (unborn)", &git_unborn);
+    assert_failure("rgit rev-parse HEAD (unborn)", &rgit_unborn);
+    assert_same(
+        "rgit rev-parse HEAD (unborn) stdout",
+        &common::stdout(&git_unborn),
+        &common::stdout(&rgit_unborn),
+    );
+}
+
+#[test]
+fn branch_lifecycle_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "a\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "first"]);
+    repo.write("b.txt", "b\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "second"]);
+
+    // Create via rgit, list via both: outputs must agree.
+    assert_success(
+        "rgit branch feature",
+        &repo.try_rgit(&["branch", "feature"]),
+    );
+    assert_success(
+        "rgit branch topic HEAD~1",
+        &repo.try_rgit(&["branch", "topic", "HEAD~1"]),
+    );
+    assert_same(
+        "rgit branch list",
+        &repo.git_out(&["branch"]),
+        &repo.rgit_out(&["branch"]),
+    );
+    assert_same(
+        "rgit branch --show-current",
+        &repo.git_out(&["branch", "--show-current"]),
+        &repo.rgit_out(&["branch", "--show-current"]),
+    );
+    assert_same(
+        "rgit branch -v",
+        &repo.git_out(&["branch", "-v"]),
+        &repo.rgit_out(&["branch", "-v"]),
+    );
+    // Duplicate creation must fail.
+    assert!(common::stderr(&repo.try_rgit(&["branch", "feature"])).contains("already exists"));
+    // `-d` deletes a merged branch; unmerged needs `-D`.
+    assert_success("rgit branch -d topic", &repo.try_rgit(&["branch", "-d", "topic"]));
+    assert_success("rgit branch -D feature", &repo.try_rgit(&["branch", "-D", "feature"]));
+    assert_same(
+        "rgit branch list after deletes",
+        &repo.git_out(&["branch"]),
+        &repo.rgit_out(&["branch"]),
+    );
+    // Rename a non-current branch, then verify via git.
+    assert_success("rgit branch keep", &repo.try_rgit(&["branch", "keep"]));
+    assert_success(
+        "rgit branch -m keep kept",
+        &repo.try_rgit(&["branch", "-m", "keep", "kept"]),
+    );
+    let shown = common::stdout(&repo.try_git(&["branch", "--list", "kept"]));
+    assert!(shown.contains("kept"), "git does not see renamed branch: {shown}");
+    assert!(common::stdout(&repo.try_git(&["branch", "--list", "keep"])).trim().is_empty());
+    // Deleting the checked-out branch must fail.
+    let current = repo.git_ok(&["branch", "--show-current"]);
+    assert_failure(
+        "rgit branch -D <current>",
+        &repo.try_rgit(&["branch", "-D", &current]),
+    );
+    // Invalid names must fail.
+    assert_failure("rgit branch bad..name", &repo.try_rgit(&["branch", "bad..name"]));
+}
+
+#[test]
+fn checkout_switches_branches_and_preserves_local_state() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    let default_branch = repo.git_ok(&["branch", "--show-current"]);
+    repo.write("shared.txt", "same\n");
+    repo.write("changing.txt", "v1\n");
+    repo.write("only-main.txt", "main only\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    // Feature branch: change one file, delete one, add one.
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    repo.write("changing.txt", "v2\n");
+    repo.remove("only-main.txt");
+    repo.write("only-feature.txt", "feature only\n");
+    repo.git_ok(&["add", "-A"]);
+    repo.git_ok(&["commit", "-m", "feature work"]);
+    repo.git_ok(&["checkout", &default_branch]);
+
+    // Local state that must survive: unstaged edit to a file identical in
+    // both branches, a staged new file, and an untracked file.
+    repo.write("shared.txt", "locally edited\n");
+    repo.write("staged.txt", "staged\n");
+    repo.git_ok(&["add", "staged.txt"]);
+    repo.write("untracked.txt", "untracked\n");
+
+    assert_success("rgit switch feature", &repo.try_rgit(&["switch", "feature"]));
+    assert_same(
+        "HEAD branch after switch",
+        "feature\n",
+        &format!("{}\n", repo.git_ok(&["branch", "--show-current"])),
+    );
+    assert_same("changed file updated", "v2\n", &repo.read("changing.txt"));
+    assert!(common::stdout(&repo.try_git(&["status", "--porcelain"])).contains("staged.txt"));
+    // Carried local states are untouched.
+    assert_same("carried unstaged edit", "locally edited\n", &repo.read("shared.txt"));
+    assert_same("carried untracked file", "untracked\n", &repo.read("untracked.txt"));
+    assert!(!repo.path_of("only-main.txt").exists(), "file deleted on feature branch still present");
+    assert_same("feature-only file present", "feature only\n", &repo.read("only-feature.txt"));
+
+    // Switching back restores the main-only file and the old contents.
+    assert_success(
+        "rgit checkout main",
+        &repo.try_rgit(&["checkout", &default_branch]),
+    );
+    assert_same("changed file restored", "v1\n", &repo.read("changing.txt"));
+    assert_same("main-only file restored", "main only\n", &repo.read("only-main.txt"));
+    assert!(!repo.path_of("only-feature.txt").exists());
+    assert_same(
+        "status porcelain after round trip",
+        &repo.git_out(&["status", "--porcelain"]),
+        &repo.rgit_out(&["status", "--porcelain"]),
+    );
+
+    // Switching to the current branch is a successful no-op.
+    assert_success(
+        "rgit switch to current branch",
+        &repo.try_rgit(&["switch", &default_branch]),
+    );
+}
+
+#[test]
+fn checkout_refuses_to_overwrite_local_changes() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    let default_branch = repo.git_ok(&["branch", "--show-current"]);
+    repo.write("changing.txt", "v1\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    repo.write("changing.txt", "v2\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "feature work"]);
+    repo.git_ok(&["checkout", &default_branch]);
+
+    // Dirty the file that differs between branches: checkout must refuse.
+    repo.write("changing.txt", "local edit\n");
+    let refused = repo.try_rgit(&["checkout", "feature"]);
+    assert_failure("rgit checkout over dirty file", &refused);
+    assert!(
+        common::stderr(&refused).contains("changing.txt"),
+        "refusal should name the file: {}",
+        common::stderr(&refused)
+    );
+    assert_same(
+        "still on original branch after refusal",
+        &default_branch,
+        &repo.git_ok(&["branch", "--show-current"]),
+    );
+    assert_same("dirty content preserved", "local edit\n", &repo.read("changing.txt"));
+
+    // `--force` discards the local change and switches.
+    assert_success(
+        "rgit checkout -f feature",
+        &repo.try_rgit(&["checkout", "-f", "feature"]),
+    );
+    assert_same("forced checkout updated file", "v2\n", &repo.read("changing.txt"));
+
+    // Detached checkout by commit id.
+    repo.git_ok(&["checkout", &default_branch]);
+    let base_id = repo.git_ok(&["rev-parse", "HEAD"]);
+    assert_success(
+        "rgit checkout <base id>",
+        &repo.try_rgit(&["checkout", &base_id]),
+    );
+    assert_same("detached HEAD is base", &base_id, &repo.git_ok(&["rev-parse", "HEAD"]));
+    assert!(
+        repo.try_git(&["symbolic-ref", "-q", "HEAD"]).status.success() == false,
+        "HEAD should be detached"
+    );
+}
+
+#[test]
+fn checkout_b_creates_and_switches() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "a\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    let base = repo.git_ok(&["rev-parse", "HEAD"]);
+
+    assert_success(
+        "rgit checkout -b topic",
+        &repo.try_rgit(&["checkout", "-b", "topic"]),
+    );
+    assert_same(
+        "on new branch",
+        "topic\n",
+        &format!("{}\n", repo.git_ok(&["branch", "--show-current"])),
+    );
+    assert_same("new branch at base", &base, &repo.git_ok(&["rev-parse", "topic"]));
+    // Creating an existing branch with -b (no -B) must fail.
+    assert_failure("rgit checkout -b topic again", &repo.try_rgit(&["checkout", "-b", "topic"]));
 }

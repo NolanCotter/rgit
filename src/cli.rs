@@ -31,6 +31,22 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("status", "status", "Show the working tree status"),
     ("log", "log [<revision>]", "Show commit logs"),
+    ("branch", "branch [-a] [-v] [<name> [<start>]]", "List, create, delete branches"),
+    (
+        "rev-parse",
+        "rev-parse [--verify] [--short[=<n>]] <rev>...",
+        "Resolve revisions to object ids",
+    ),
+    (
+        "checkout",
+        "checkout [-f] [--detach] [-b <name>] <branch|commit>",
+        "Switch branches or restore worktree files",
+    ),
+    (
+        "switch",
+        "switch [-f] [-c <name>] <branch>",
+        "Switch to a branch",
+    ),
 ];
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -50,6 +66,10 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "commit" => crate::commit::run(rest),
         "status" => crate::status::run(rest),
         "log" => crate::log::run(rest),
+        "branch" => crate::branch::run(rest),
+        "rev-parse" => crate::revparse::run(rest),
+        "checkout" => crate::checkout::run(rest, crate::checkout::Mode::Checkout),
+        "switch" => crate::checkout::run(rest, crate::checkout::Mode::Switch),
         "help" => help(rest),
         "--help" | "-h" => {
             print_usage();
