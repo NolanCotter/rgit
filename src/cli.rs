@@ -56,6 +56,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "diff [--staged] [--stat|--name-only|--name-status] [<rev> [<rev>]] [-- <path>...]",
         "Show changes between commits, index, and worktree",
     ),
+    (
+        "show",
+        "show [--stat|--name-only|--name-status] [<rev>] [-- <path>...]",
+        "Show a commit, tag, tree, or blob",
+    ),
 ];
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -84,6 +89,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "rm" => crate::rm_mv::run_rm(rest),
         "mv" => crate::rm_mv::run_mv(rest),
         "diff" => crate::diff::run(rest),
+        "show" => crate::show::run(rest),
         "help" => help(rest),
         "--help" | "-h" => {
             print_usage();

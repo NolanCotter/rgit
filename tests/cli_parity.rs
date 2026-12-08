@@ -860,3 +860,59 @@ fn diff_binary_and_new_file_match_git() {
         &repo.rgit_out(&["diff", "--staged", "--name-status"]),
     );
 }
+
+#[test]
+fn show_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "one\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "first commit", "-m", "with a body\n\nand a second paragraph"]);
+    repo.write("a.txt", "one\ntwo\n");
+    repo.write("b.txt", "new file\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "second commit"]);
+
+    for args in [
+        &["show"][..],
+        &["show", "HEAD"],
+        &["show", "HEAD~1"],
+        &["show", "--stat", "HEAD"],
+        &["show", "--name-only", "HEAD"],
+        &["show", "--name-status", "HEAD~1"],
+        &["show", "-U0", "HEAD"],
+        &["show", "HEAD", "--", "a.txt"],
+        &["show", "HEAD:a.txt"],
+        &["show", "HEAD^{tree}"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    // Annotated tag: tag header + tagged commit.
+    repo.git_ok(&["tag", "-a", "v1", "-m", "version one"]);
+    assert_same(
+        "rgit show v1",
+        &repo.git_out(&["show", "v1"]),
+        &repo.rgit_out(&["show", "v1"]),
+    );
+
+    // Merge commit: header and message only, no diff.
+    repo.git_ok(&["checkout", "-b", "side"]);
+    repo.write("side.txt", "side\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "side work"]);
+    repo.git_ok(&["checkout", "-"]);
+    repo.write("main.txt", "main\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "main work"]);
+    repo.git_ok(&["merge", "--no-ff", "-m", "merge side", "side"]);
+    assert_same(
+        "rgit show merge commit",
+        &repo.git_out(&["show", "HEAD"]),
+        &repo.rgit_out(&["show", "HEAD"]),
+    );
+}

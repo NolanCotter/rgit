@@ -41,11 +41,11 @@ enum SideKind {
 }
 
 #[derive(Clone)]
-struct SideEntry {
-    present: bool,
-    mode: u32,
-    oid: Option<gix::ObjectId>,
-    content: Option<Vec<u8>>,
+pub(crate) struct SideEntry {
+    pub(crate) present: bool,
+    pub(crate) mode: u32,
+    pub(crate) oid: Option<gix::ObjectId>,
+    pub(crate) content: Option<Vec<u8>>,
 }
 
 impl SideEntry {
@@ -59,11 +59,11 @@ impl SideEntry {
     }
 }
 
-struct Change {
-    path: Vec<u8>,
-    old_path: Option<Vec<u8>>, // Some for renames (exact-content pairing)
-    before: SideEntry,
-    after: SideEntry,
+pub(crate) struct Change {
+    pub(crate) path: Vec<u8>,
+    pub(crate) old_path: Option<Vec<u8>>, // Some for renames (exact-content pairing)
+    pub(crate) before: SideEntry,
+    pub(crate) after: SideEntry,
 }
 
 pub fn run(args: Vec<OsString>) -> Result<()> {
@@ -188,32 +188,9 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
                 write_patch(&repo, change, options.context, &mut stdout)?;
             }
         }
-        Output::NameOnly => {
-            for change in &changes {
-                stdout.write_all(&change.path)?;
-                stdout.write_all(b"\n")?;
-            }
-        }
-        Output::NameStatus => {
-            for change in &changes {
-                let letter = status_letter(change);
-                match &change.old_path {
-                    Some(old) => {
-                        write!(stdout, "{letter}100\t")?;
-                        stdout.write_all(old)?;
-                        stdout.write_all(b"\t")?;
-                        stdout.write_all(&change.path)?;
-                        stdout.write_all(b"\n")?;
-                    }
-                    None => {
-                        write!(stdout, "{letter}\t")?;
-                        stdout.write_all(&change.path)?;
-                        stdout.write_all(b"\n")?;
-                    }
-                }
-            }
-        }
-        Output::Stat => write_stat(&changes)?,
+        Output::NameOnly => write_name_output(&changes, false, &mut stdout)?,
+        Output::NameStatus => write_name_output(&changes, true, &mut stdout)?,
+        Output::Stat => write_stat(&changes, &mut stdout)?,
     }
     Ok(())
 }
@@ -298,7 +275,7 @@ fn treeish_resolves(repo: &gix::Repository, spec: &str) -> bool {
     object.peel_to_tree().is_ok()
 }
 
-fn tree_map_for_spec(
+pub(crate) fn tree_map_for_spec(
     repo: &gix::Repository,
     spec: &str,
 ) -> Result<BTreeMap<Vec<u8>, (gix::ObjectId, gix::index::entry::Mode)>> {
@@ -479,7 +456,7 @@ fn detect_exact_renames(changes: &mut Vec<Change>) {
     });
 }
 
-fn abbreviate(repo: &gix::Repository, id: gix::ObjectId) -> String {
+pub(crate) fn abbreviate(repo: &gix::Repository, id: gix::ObjectId) -> String {
     let hex = id.to_string();
     // Worktree-side ids may not exist in the odb yet; if the full id does not
     // resolve either, the 7-char prefix is as good as it gets.
@@ -507,7 +484,7 @@ fn side_content(entry: &SideEntry) -> &[u8] {
     entry.content.as_deref().unwrap_or(&[])
 }
 
-fn write_patch(
+pub(crate) fn write_patch(
     repo: &gix::Repository,
     change: &Change,
     context: u32,
@@ -598,6 +575,61 @@ fn write_patch(
     Ok(())
 }
 
+/// Render `--name-only` (status=false) or `--name-status` (status=true).
+pub(crate) fn write_name_output(changes: &[Change], status: bool, out: &mut dyn Write) -> Result<()> {
+    for change in changes {
+        if !status {
+            out.write_all(&change.path)?;
+            out.write_all(b"\n")?;
+            continue;
+        }
+        let letter = status_letter(change);
+        match &change.old_path {
+            Some(old) => {
+                write!(out, "{letter}100\t")?;
+                out.write_all(old)?;
+                out.write_all(b"\t")?;
+                out.write_all(&change.path)?;
+                out.write_all(b"\n")?;
+            }
+            None => {
+                write!(out, "{letter}\t")?;
+                out.write_all(&change.path)?;
+                out.write_all(b"\n")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compute the change list between two entry maps (tree-to-tree), with
+/// exact-rename detection applied.
+pub(crate) fn changes_between_maps(
+    repo: &gix::Repository,
+    before_map: &BTreeMap<Vec<u8>, (gix::ObjectId, gix::index::entry::Mode)>,
+    after_map: &BTreeMap<Vec<u8>, (gix::ObjectId, gix::index::entry::Mode)>,
+) -> Result<Vec<Change>> {
+    let mut all_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
+    all_paths.extend(before_map.keys().cloned());
+    all_paths.extend(after_map.keys().cloned());
+    let mut changes = Vec::new();
+    for path in &all_paths {
+        let before = entry_from_map(repo, before_map, path)?;
+        let after = entry_from_map(repo, after_map, path)?;
+        if entries_equal(&before, &after) || (!before.present && !after.present) {
+            continue;
+        }
+        changes.push(Change {
+            path: path.clone(),
+            old_path: None,
+            before,
+            after,
+        });
+    }
+    detect_exact_renames(&mut changes);
+    Ok(changes)
+}
+
 fn before_path(change: &Change) -> &[u8] {
     change
         .old_path
@@ -607,6 +639,28 @@ fn before_path(change: &Change) -> &[u8] {
 
 struct Collector {
     buf: Vec<u8>,
+    before: Vec<u8>,
+}
+
+fn funcname_context(before: &[u8], header: gix::diff::blob::unified_diff::HunkHeader) -> Option<Vec<u8>> {
+    // Lines before the hunk (1-based start, so start-1 preceding lines).
+    let preceding = (header.before_hunk_start.saturating_sub(1)) as usize;
+    if preceding == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(before);
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.truncate(preceding);
+    for line in lines.iter().rev() {
+        let Some(first) = line.bytes().next() else {
+            continue;
+        };
+        if first.is_ascii_alphanumeric() || first == b'_' || first == b'$' {
+            let truncated: String = line.chars().take(80).collect();
+            return Some(truncated.into_bytes());
+        }
+    }
+    None
 }
 
 impl gix::diff::blob::unified_diff::ConsumeHunk for Collector {
@@ -628,12 +682,20 @@ impl gix::diff::blob::unified_diff::ConsumeHunk for Collector {
                 format!("{start},{len}")
             }
         }
-        let head = format!(
-            "@@ -{} +{} @@\n",
+        let mut head = format!(
+            "@@ -{} +{} @@",
             range(header.before_hunk_start, header.before_hunk_len),
             range(header.after_hunk_start, header.after_hunk_len),
         );
-        self.buf.extend_from_slice(head.as_bytes());
+        if let Some(funcname) = funcname_context(&self.before, header) {
+            head.push(' ');
+            self.buf.extend_from_slice(head.as_bytes());
+            self.buf.extend_from_slice(&funcname);
+            self.buf.push(b'\n');
+        } else {
+            head.push('\n');
+            self.buf.extend_from_slice(head.as_bytes());
+        }
         for (kind, content) in lines {
             self.buf.push(kind.to_prefix() as u8);
             self.buf.extend_from_slice(content);
@@ -657,7 +719,10 @@ fn unified_hunks(before: &[u8], after: &[u8], context: u32) -> Vec<u8> {
         gix::diff::blob::Algorithm::Myers,
         &input,
     );
-    let collector = Collector { buf: Vec::new() };
+    let collector = Collector {
+        buf: Vec::new(),
+        before: before.to_vec(),
+    };
     let unified = UnifiedDiff::new(
         &diff,
         &input,
@@ -679,8 +744,7 @@ fn line_stats(before: &[u8], after: &[u8]) -> (usize, usize) {
     (diff.count_additions() as usize, diff.count_removals() as usize)
 }
 
-fn write_stat(changes: &[Change]) -> Result<()> {
-    let mut stdout = std::io::stdout().lock();
+pub(crate) fn write_stat(changes: &[Change], stdout: &mut dyn Write) -> Result<()> {
     let mut rows: Vec<(String, usize, usize)> = Vec::new();
     let mut total_ins = 0usize;
     let mut total_del = 0usize;
