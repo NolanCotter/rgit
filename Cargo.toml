@@ -8,7 +8,7 @@ description = "Rust-native Git-compatible version control focused on small fast 
 
 [dependencies]
 anyhow = "1.0"
-gix = { version = "=0.91.0", default-features = false, features = ["sha1", "index", "excludes", "attributes", "status", "revision"] }
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "index", "excludes", "attributes", "status", "revision", "blob-diff"] }
 gix-index = "=0.59.0"
 gix-object = "=0.67.0"
 gix-hash = "=0.29.0"

@@ -749,3 +749,114 @@ fn rm_and_mv_match_git() {
         &repo.rgit_out(&["ls-files", "-s"]),
     );
 }
+
+#[test]
+fn diff_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("tracked.txt", "one\ntwo\nthree\n");
+    repo.write("deleted.txt", "gone\n");
+    repo.write("bin.dat", "text\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    repo.write("tracked.txt", "one\ntwo changed\nthree\nfour\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "second"]);
+
+    for args in [
+        &["diff", "HEAD~1", "HEAD"][..],
+        &["diff", "--stat", "HEAD~1", "HEAD"],
+        &["diff", "--name-only", "HEAD~1", "HEAD"],
+        &["diff", "--name-status", "HEAD~1", "HEAD"],
+        &["diff", "-U1", "HEAD~1", "HEAD"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    // Worktree vs index (unstaged), index vs HEAD (staged), and HEAD diff.
+    repo.write("tracked.txt", "one\nworktree edit\nthree\nfour\n");
+    repo.remove("deleted.txt");
+    repo.write("bin.dat", "changed\n");
+    repo.write("staged.txt", "staged new\n");
+    repo.git_ok(&["add", "staged.txt", "bin.dat"]);
+    repo.write("bin.dat", "changed again\n");
+
+    for args in [
+        &["diff"][..],
+        &["diff", "--staged"],
+        &["diff", "--cached"],
+        &["diff", "HEAD"],
+        &["diff", "--stat", "HEAD"],
+        &["diff", "--name-status", "HEAD"],
+        &["diff", "--", "tracked.txt"],
+        &["diff", "tracked.txt"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    // Clean tree: empty diff.
+    repo.git_ok(&["add", "-A"]);
+    repo.git_ok(&["commit", "-m", "third"]);
+    assert_same(
+        "rgit diff clean",
+        &repo.git_out(&["diff", "HEAD"]),
+        &repo.rgit_out(&["diff", "HEAD"]),
+    );
+    assert_same(
+        "rgit diff --stat clean",
+        &repo.git_out(&["diff", "--stat", "HEAD"]),
+        &repo.rgit_out(&["diff", "--stat", "HEAD"]),
+    );
+}
+
+#[test]
+fn diff_binary_and_new_file_match_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "a\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    // New staged text file: exercise new-file patch headers.
+    repo.write("new.txt", "brand new\nlines\n");
+    repo.git_ok(&["add", "new.txt"]);
+    assert_same(
+        "rgit diff --staged new file",
+        &repo.git_out(&["diff", "--staged"]),
+        &repo.rgit_out(&["diff", "--staged"]),
+    );
+
+    // Binary content (NUL byte), committed then changed.
+    repo.git_ok(&["commit", "-m", "add new"]);
+    repo.write("blob.bin", [0u8, 1, 2, 3, 255, 254]);
+    repo.git_ok(&["add", "blob.bin"]);
+    repo.git_ok(&["commit", "-m", "add binary"]);
+    repo.write("blob.bin", [0u8, 9, 9, 9, 255, 254]);
+    assert_same(
+        "rgit diff binary worktree",
+        &repo.git_out(&["diff"]),
+        &repo.rgit_out(&["diff"]),
+    );
+
+    // Exact rename staged via git mv: similarity 100% rename patch.
+    repo.git_ok(&["checkout", "--", "blob.bin"]);
+    repo.git_ok(&["mv", "a.txt", "renamed.txt"]);
+    assert_same(
+        "rgit diff --staged rename",
+        &repo.git_out(&["diff", "--staged"]),
+        &repo.rgit_out(&["diff", "--staged"]),
+    );
+    assert_same(
+        "rgit diff --staged --name-status rename",
+        &repo.git_out(&["diff", "--staged", "--name-status"]),
+        &repo.rgit_out(&["diff", "--staged", "--name-status"]),
+    );
+}

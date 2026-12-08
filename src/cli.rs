@@ -51,6 +51,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("cat-file", "cat-file (-t|-s|-p|-e) <object>", "Show object contents"),
     ("rm", "rm [-f] [--cached] [-r] <path>...", "Remove files from worktree and index"),
     ("mv", "mv [-f] <source>... <destination>", "Move or rename a tracked file"),
+    (
+        "diff",
+        "diff [--staged] [--stat|--name-only|--name-status] [<rev> [<rev>]] [-- <path>...]",
+        "Show changes between commits, index, and worktree",
+    ),
 ];
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -78,6 +83,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "cat-file" => crate::catfile::run(rest),
         "rm" => crate::rm_mv::run_rm(rest),
         "mv" => crate::rm_mv::run_mv(rest),
+        "diff" => crate::diff::run(rest),
         "help" => help(rest),
         "--help" | "-h" => {
             print_usage();

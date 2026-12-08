@@ -10,6 +10,8 @@ mod checkout;
 mod cli;
 #[path = "../commit.rs"]
 mod commit;
+#[path = "../diff.rs"]
+mod diff;
 #[path = "../fastblob.rs"]
 mod fastblob;
 #[path = "../hooks.rs"]
