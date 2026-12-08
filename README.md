@@ -43,9 +43,9 @@ printf 'add\0.\0\0commit\0-m\0import\0\0' | rgit batch
 ```
 
 Sequences of `add` + `commit` run transactionally in memory: files are
-scanned, hashed, and packed by worker threads (fused scan+prepare), the
+scanned, hashed, and packed by worker threads (parallel scan, then chunked prepare), the
 bulk pack is written by a background thread while trees are built, and
-the result publishes as one pack, one index write, one ref update, and a
+the result publishes as bulk+final packs, one index write, one ref update, and a
 batched reflog append. If anything falls back or fails partway, nothing
 is published. Unsupported shapes execute the literal command loop
 in-process.
