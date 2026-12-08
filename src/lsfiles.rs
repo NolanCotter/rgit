@@ -1,0 +1,232 @@
+//! `rgit ls-files` - list files in the index.
+//!
+//! Supports the default listing plus `-s/--stage`, `-t/--tag`,
+//! `-d/--deleted`, `-m/--modified` and `-z`. Pathspec arguments (files or
+//! directories, relative to the current directory) restrict the listing.
+//! `--others` (untracked files) is not implemented yet.
+
+use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
+use std::io::Write;
+
+const USAGE: &str = "usage: rgit ls-files [-s] [-t] [-d] [-m] [-z] [--] [<path>...]";
+
+struct Options {
+    stage: bool,
+    tag: bool,
+    deleted: bool,
+    modified: bool,
+    nul: bool,
+    paths: Vec<Vec<u8>>,
+}
+
+pub fn run(args: Vec<OsString>) -> Result<()> {
+    let Some(mut options) = parse_args(&args)? else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    let repo = gix::discover(".").context("failed to discover a Git repository")?;
+    crate::repo_safety::ensure_supported_repository(&repo)?;
+    let workdir = repo
+        .workdir()
+        .map(|p| p.to_owned())
+        .ok_or_else(|| anyhow::anyhow!("this operation must be run in a work tree"))?;
+    let prefix = crate::index::current_prefix(&repo);
+    apply_prefix(&mut options.paths, &prefix);
+    let index = crate::index::open_or_empty(&repo)?;
+    let mut stdout = std::io::stdout().lock();
+
+    for entry in index.entries() {
+        let path: &[u8] = entry.path(&index);
+        if !options.paths.is_empty() && !path_matches(path, &options.paths) {
+            continue;
+        }
+        let exists = workdir
+            .join(String::from_utf8_lossy(path).into_owned())
+            .symlink_metadata()
+            .is_ok();
+        let modified = exists
+            && !crate::index::worktree_entry_matches(&workdir, path, entry.id, entry.mode);
+        // Git's `-m` includes deleted files; `-d` shows only deleted ones.
+        if options.deleted && options.modified {
+            if exists && !modified {
+                continue;
+            }
+        } else if options.deleted {
+            if exists {
+                continue;
+            }
+        } else if options.modified && exists && !modified {
+            continue;
+        }
+
+        let mut line: Vec<u8> = Vec::new();
+        if options.tag {
+            // Git only shows R/M letters when -d/-m are also given.
+            let letter = if !exists && options.deleted {
+                b'R'
+            } else if (modified || !exists) && options.modified {
+                b'M'
+            } else {
+                b'H'
+            };
+            line.push(letter);
+            line.push(b' ');
+        }
+        if options.stage {
+            line.extend_from_slice(
+                format!(
+                    "{:06o} {} {}\t",
+                    mode_value(entry.mode),
+                    entry.id,
+                    stage_number(entry.stage())
+                )
+                .as_bytes(),
+            );
+        }
+        line.extend_from_slice(path);
+        line.push(if options.nul { 0 } else { b'\n' });
+        stdout.write_all(&line)?;
+    }
+    Ok(())
+}
+
+fn stage_number(stage: gix::index::entry::Stage) -> u8 {
+    use gix::index::entry::Stage;
+    match stage {
+        Stage::Unconflicted => 0,
+        Stage::Base => 1,
+        Stage::Ours => 2,
+        Stage::Theirs => 3,
+    }
+}
+
+fn mode_value(mode: gix::index::entry::Mode) -> u32 {
+    match mode {
+        gix::index::entry::Mode::FILE => 0o100644,
+        gix::index::entry::Mode::FILE_EXECUTABLE => 0o100755,
+        gix::index::entry::Mode::SYMLINK => 0o120000,
+        gix::index::entry::Mode::COMMIT => 0o160000,
+        _ => 0o100644,
+    }
+}
+
+fn path_matches(path: &[u8], specs: &[Vec<u8>]) -> bool {
+    specs.iter().any(|spec| {
+        spec.is_empty()
+            || path == spec.as_slice()
+            || (path.len() > spec.len()
+                && &path[..spec.len()] == spec.as_slice()
+                && path[spec.len()] == b'/')
+    })
+}
+
+fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
+    let mut options = Options {
+        stage: false,
+        tag: false,
+        deleted: false,
+        modified: false,
+        nul: false,
+        paths: Vec::new(),
+    };
+    let mut parse_options = true;
+    for raw in args {
+        let arg = raw.to_string_lossy();
+        if parse_options {
+            match arg.as_ref() {
+                "-h" | "--help" => return Ok(None),
+                "--" => {
+                    parse_options = false;
+                    continue;
+                }
+                _ => {
+                    if arg.starts_with("--") {
+                        match arg.as_ref() {
+                            "--stage" => options.stage = true,
+                            "--tag" => options.tag = true,
+                            "--deleted" => options.deleted = true,
+                            "--modified" => options.modified = true,
+                            "--others" => bail!("`ls-files --others` is not implemented yet"),
+                            _ => bail!("unsupported ls-files argument `{arg}`\n\n{USAGE}"),
+                        }
+                        continue;
+                    }
+                    if arg.starts_with('-') && arg.len() > 1 {
+                        for ch in arg[1..].chars() {
+                            match ch {
+                                's' => options.stage = true,
+                                't' => options.tag = true,
+                                'd' => options.deleted = true,
+                                'm' => options.modified = true,
+                                'z' => options.nul = true,
+                                _ => bail!("unsupported ls-files flag `-{ch}`\n\n{USAGE}"),
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        options.paths.push(resolve_pathspec(&arg));
+    }
+    Ok(Some(options))
+}
+
+fn resolve_pathspec(arg: &str) -> Vec<u8> {
+    if arg == "." {
+        return Vec::new();
+    }
+    let trimmed = arg.trim_end_matches('/');
+    trimmed.replace('\\', "/").into_bytes()
+}
+
+/// Interpret pathspecs relative to the subdirectory the command ran from.
+fn apply_prefix(paths: &mut [Vec<u8>], prefix: &[u8]) {
+    if prefix.is_empty() {
+        return;
+    }
+    for path in paths.iter_mut() {
+        if path.is_empty() {
+            *path = prefix.to_vec();
+            path.pop();
+            continue;
+        }
+        let mut next = prefix.to_vec();
+        next.extend_from_slice(path);
+        *path = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_ls_files_forms() {
+        let opts = parse_args(&args(&["-s", "-t", "src"])).unwrap().expect("opts");
+        assert!(opts.stage && opts.tag);
+        assert_eq!(opts.paths, [b"src".to_vec()]);
+
+        let opts = parse_args(&args(&["-dm", "--", "-weird"])).unwrap().expect("opts");
+        assert!(opts.deleted && opts.modified);
+        assert_eq!(opts.paths, [b"-weird".to_vec()]);
+
+        assert!(parse_args(&args(&["--bogus"])).is_err());
+        assert!(parse_args(&args(&["--others"])).is_err());
+        assert!(parse_args(&args(&["--help"])).unwrap().is_none());
+    }
+
+    #[test]
+    fn matches_files_and_directories() {
+        let specs = vec![b"src".to_vec(), b"a.txt".to_vec()];
+        assert!(path_matches(b"a.txt", &specs));
+        assert!(path_matches(b"src/main.rs", &specs));
+        assert!(!path_matches(b"src2/main.rs", &specs));
+        assert!(!path_matches(b"b.txt", &specs));
+    }
+}

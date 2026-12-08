@@ -2,6 +2,8 @@
 mod add;
 #[path = "../branch.rs"]
 mod branch;
+#[path = "../catfile.rs"]
+mod catfile;
 #[path = "../checkout.rs"]
 mod checkout;
 #[path = "../cli.rs"]
@@ -16,12 +18,16 @@ mod hooks;
 mod index;
 #[path = "../init.rs"]
 mod init;
+#[path = "../lsfiles.rs"]
+mod lsfiles;
 #[path = "../log.rs"]
 mod log;
 #[path = "../network.rs"]
 mod network;
 #[path = "../repo_safety.rs"]
 mod repo_safety;
+#[path = "../rm_mv.rs"]
+mod rm_mv;
 #[path = "../revparse.rs"]
 mod revparse;
 #[path = "../status.rs"]

@@ -617,3 +617,135 @@ fn checkout_b_creates_and_switches() {
     // Creating an existing branch with -b (no -B) must fail.
     assert_failure("rgit checkout -b topic again", &repo.try_rgit(&["checkout", "-b", "topic"]));
 }
+
+#[test]
+fn ls_files_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("tracked.txt", "one\n");
+    repo.write("sub/inner.txt", "inner\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    // One modified, one deleted, one staged-new file.
+    repo.write("tracked.txt", "two\n");
+    repo.remove("sub/inner.txt");
+    repo.write("staged.txt", "staged\n");
+    repo.git_ok(&["add", "staged.txt"]);
+
+    for args in [
+        &["ls-files"][..],
+        &["ls-files", "-s"],
+        &["ls-files", "-t"],
+        &["ls-files", "-d"],
+        &["ls-files", "-m"],
+        &["ls-files", "tracked.txt"],
+        &["ls-files", "sub"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+}
+
+#[test]
+fn cat_file_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "hello\n");
+    repo.write("dir/b.txt", "world\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    for args in [
+        &["cat-file", "-t", "HEAD"][..],
+        &["cat-file", "-t", "HEAD:a.txt"],
+        &["cat-file", "-s", "HEAD:a.txt"],
+        &["cat-file", "-p", "HEAD:a.txt"],
+        &["cat-file", "-p", "HEAD"],
+        &["cat-file", "-p", "HEAD^{tree}"],
+        &["cat-file", "blob", "HEAD:dir/b.txt"],
+        &["cat-file", "commit", "HEAD"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    assert_success("rgit cat-file -e existing", &repo.try_rgit(&["cat-file", "-e", "HEAD"]));
+    assert_failure(
+        "rgit cat-file -e missing",
+        &repo.try_rgit(&["cat-file", "-e", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"]),
+    );
+    assert_failure("rgit cat-file -p missing", &repo.try_rgit(&["cat-file", "-p", "no-such-ref"]));
+}
+
+#[test]
+fn rm_and_mv_match_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("keep.txt", "keep\n");
+    repo.write("remove-me.txt", "bye\n");
+    repo.write("cached.txt", "cached\n");
+    repo.write("dirty.txt", "clean\n");
+    repo.write("rename-me.txt", "rename\n");
+    repo.write("dir/inner.txt", "inner\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    // rm refuses dirty files without -f.
+    repo.write("dirty.txt", "dirty\n");
+    assert_failure("rgit rm dirty file", &repo.try_rgit(&["rm", "dirty.txt"]));
+    assert!(repo.path_of("dirty.txt").exists());
+    assert_success("rgit rm -f dirty file", &repo.try_rgit(&["rm", "-f", "dirty.txt"]));
+    assert!(!repo.path_of("dirty.txt").exists());
+
+    // Clean rm removes worktree file and index entry.
+    assert_success("rgit rm remove-me.txt", &repo.try_rgit(&["rm", "remove-me.txt"]));
+    assert!(!repo.path_of("remove-me.txt").exists());
+
+    // --cached keeps the worktree file but drops the index entry.
+    assert_success(
+        "rgit rm --cached cached.txt",
+        &repo.try_rgit(&["rm", "--cached", "cached.txt"]),
+    );
+    assert!(repo.path_of("cached.txt").exists());
+    let porcelain = common::stdout(&repo.try_git(&["status", "--porcelain"]));
+    assert!(porcelain.contains("cached.txt"), "git status should show cached.txt untracked/deleted: {porcelain}");
+
+    // Directory rm needs -r.
+    assert_failure("rgit rm dir without -r", &repo.try_rgit(&["rm", "dir"]));
+    assert_success("rgit rm -r dir", &repo.try_rgit(&["rm", "-r", "dir"]));
+    assert!(!repo.path_of("dir").exists());
+
+    // mv renames in worktree + index; verify through git.
+    assert_success(
+        "rgit mv rename-me.txt renamed.txt",
+        &repo.try_rgit(&["mv", "rename-me.txt", "renamed.txt"]),
+    );
+    assert!(!repo.path_of("rename-me.txt").exists());
+    assert_same("moved content", "rename\n", &repo.read("renamed.txt"));
+    assert_failure("rgit mv untracked", &repo.try_rgit(&["mv", "cached.txt", "other.txt"]));
+    assert_failure(
+        "rgit mv onto existing tracked file",
+        &repo.try_rgit(&["mv", "renamed.txt", "keep.txt"]),
+    );
+
+    // Final state must match what git reports for the same operations space:
+    // fsck must pass and status must agree between git and rgit reads.
+    let fsck = repo.try_git(&["fsck", "--strict"]);
+    assert_success("git fsck after rm/mv", &fsck);
+    assert_same(
+        "rgit status after rm/mv",
+        &repo.git_out(&["status", "--porcelain"]),
+        &repo.rgit_out(&["status", "--porcelain"]),
+    );
+    assert_same(
+        "rgit ls-files after rm/mv",
+        &repo.git_out(&["ls-files", "-s"]),
+        &repo.rgit_out(&["ls-files", "-s"]),
+    );
+}

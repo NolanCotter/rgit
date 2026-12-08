@@ -117,6 +117,8 @@ struct StatusData {
     unborn: bool,
     heading: BString,
     staged: BTreeMap<BString, StagedKind>,
+    /// For staged renames/copies: new path -> source path.
+    staged_source: BTreeMap<BString, BString>,
     worktree: BTreeMap<BString, WorktreeKind>,
     untracked: BTreeSet<BString>,
 }
@@ -154,6 +156,7 @@ fn collect_status(repo: &gix::Repository) -> Result<StatusData> {
     drop(head);
 
     let mut staged = BTreeMap::new();
+    let mut staged_source = BTreeMap::new();
     let mut worktree = BTreeMap::new();
     let mut untracked = BTreeSet::new();
 
@@ -169,7 +172,10 @@ fn collect_status(repo: &gix::Repository) -> Result<StatusData> {
         let item = item.context("failed to compute repository status")?;
         match item {
             gix::status::Item::TreeIndex(change) => {
-                let (kind, path) = describe_index_change(&change);
+                let (kind, path, source) = describe_index_change(&change);
+                if let Some(source) = source {
+                    staged_source.insert(path.clone(), source);
+                }
                 staged.insert(path, kind);
             }
             gix::status::Item::IndexWorktree(item) => {
@@ -193,6 +199,7 @@ fn collect_status(repo: &gix::Repository) -> Result<StatusData> {
         unborn,
         heading,
         staged,
+        staged_source,
         worktree,
         untracked,
     })
@@ -218,6 +225,10 @@ fn write_porcelain(data: &StatusData, out: &mut dyn Write) -> Result<()> {
             .map(|kind| kind.xy())
             .unwrap_or(' ');
         out.write_all(&[x as u8, y as u8, b' '])?;
+        if let Some(source) = data.staged_source.get(&path) {
+            write_porcelain_path(out, source)?;
+            out.write_all(b" -> ")?;
+        }
         write_porcelain_path(out, &path)?;
         out.write_all(b"\n")?;
     }
@@ -284,6 +295,10 @@ fn write_long(data: &StatusData, out: &mut dyn Write) -> Result<()> {
         for (path, kind) in &data.staged {
             out.write_all(b"\t")?;
             out.write_all(kind.long_label().as_bytes())?;
+            if let Some(source) = data.staged_source.get(path) {
+                out.write_all(source)?;
+                out.write_all(b" -> ")?;
+            }
             out.write_all(path)?;
             out.write_all(b"\n")?;
         }
@@ -349,21 +364,33 @@ fn branch_name(head: &gix::Head<'_>) -> String {
         .unwrap_or_else(|| "HEAD".to_string())
 }
 
-fn describe_index_change(change: &gix::diff::index::Change) -> (StagedKind, BString) {
+fn describe_index_change(
+    change: &gix::diff::index::Change,
+) -> (StagedKind, BString, Option<BString>) {
     use gix::diff::index::ChangeRef;
     match change {
-        ChangeRef::Addition { location, .. } => (StagedKind::Added, location.as_ref().to_owned()),
-        ChangeRef::Deletion { location, .. } => (StagedKind::Deleted, location.as_ref().to_owned()),
-        ChangeRef::Modification { location, .. } => {
-            (StagedKind::Modified, location.as_ref().to_owned())
+        ChangeRef::Addition { location, .. } => {
+            (StagedKind::Added, location.as_ref().to_owned(), None)
         }
-        ChangeRef::Rewrite { location, copy, .. } => (
+        ChangeRef::Deletion { location, .. } => {
+            (StagedKind::Deleted, location.as_ref().to_owned(), None)
+        }
+        ChangeRef::Modification { location, .. } => {
+            (StagedKind::Modified, location.as_ref().to_owned(), None)
+        }
+        ChangeRef::Rewrite {
+            location,
+            source_location,
+            copy,
+            ..
+        } => (
             if *copy {
                 StagedKind::Copied
             } else {
                 StagedKind::Renamed
             },
             location.as_ref().to_owned(),
+            Some(source_location.as_ref().to_owned()),
         ),
     }
 }

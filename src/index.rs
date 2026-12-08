@@ -243,6 +243,112 @@ pub fn stat_for_path(path: &std::path::Path) -> anyhow::Result<gix::index::entry
     Ok(stat)
 }
 
+/// Compute the blob object id for `contents` (SHA-1, the only supported hash).
+pub(crate) fn blob_object_id(contents: &[u8]) -> gix::ObjectId {
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(format!("blob {}\0", contents.len()).as_bytes());
+    hasher.update(contents);
+    let digest = hasher
+        .try_finalize()
+        .expect("hashing blob contents cannot fail");
+    gix::hash::ObjectId::from_bytes_or_panic(digest.as_slice())
+}
+
+/// Repository-relative prefix of the current working directory (empty at the
+/// worktree root, otherwise ending in `/`). Used to interpret pathspec
+/// arguments given from subdirectories.
+pub(crate) fn current_prefix(repo: &gix::Repository) -> Vec<u8> {
+    let Some(workdir) = repo.workdir() else {
+        return Vec::new();
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let workdir = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_owned());
+    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    match cwd.strip_prefix(&workdir) {
+        Ok(rel) if !rel.as_os_str().is_empty() => {
+            let text = rel.to_string_lossy().replace('\\', "/");
+            format!("{text}/").into_bytes()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Map of path -> (object id, mode) for all unconflicted entries in `index`.
+pub(crate) fn index_entry_map(
+    index: &gix::index::File,
+) -> std::collections::BTreeMap<Vec<u8>, (gix::ObjectId, gix::index::entry::Mode)> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in index.entries() {
+        if entry.stage() != gix::index::entry::Stage::Unconflicted {
+            continue;
+        }
+        let path: &[u8] = entry.path(index);
+        map.insert(path.to_vec(), (entry.id, entry.mode));
+    }
+    map
+}
+
+/// Map of path -> (object id, mode) for the tree HEAD points at (empty when
+/// HEAD is unborn).
+pub(crate) fn head_entry_map(
+    repo: &gix::Repository,
+) -> anyhow::Result<std::collections::BTreeMap<Vec<u8>, (gix::ObjectId, gix::index::entry::Mode)>>
+{
+    match repo.head_tree_id() {
+        Ok(tree_id) => {
+            let tree_oid = tree_id.detach();
+            Ok(index_entry_map(&repo.index_from_tree(&tree_oid)?))
+        }
+        Err(_) => Ok(std::collections::BTreeMap::new()),
+    }
+}
+
+/// True when the worktree file at `workdir/path` has the same content (and
+/// executable bit) as the blob `id`. Raw-content comparison: clean filters
+/// and CRLF conversion are not applied.
+pub(crate) fn worktree_entry_matches(
+    workdir: &std::path::Path,
+    path: &[u8],
+    id: gix::ObjectId,
+    mode: gix::index::entry::Mode,
+) -> bool {
+    let full = workdir.join(String::from_utf8_lossy(path).into_owned());
+    let metadata = match full.symlink_metadata() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if mode == gix::index::entry::Mode::COMMIT {
+        return metadata.is_dir();
+    }
+    if mode == gix::index::entry::Mode::SYMLINK {
+        if !metadata.file_type().is_symlink() {
+            return false;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        return match std::fs::read_link(&full) {
+            Ok(target) => blob_object_id(target.as_os_str().as_bytes()) == id,
+            Err(_) => false,
+        };
+    }
+    if metadata.is_dir() || metadata.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = metadata.permissions().mode() & 0o111 != 0;
+        if executable != (mode == gix::index::entry::Mode::FILE_EXECUTABLE) {
+            return false;
+        }
+    }
+    match std::fs::read(&full) {
+        Ok(bytes) => blob_object_id(&bytes) == id,
+        Err(_) => false,
+    }
+}
+
 /// Drop extensions that would be stale after an entry change: the tree cache (TREE) and
 /// resolve-undo records (REUC). The untracked cache and fsmonitor data have no removal
 /// API in `gix-index`; they are handled by [`write_index`]'s extension policy (the

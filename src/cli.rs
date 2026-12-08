@@ -47,6 +47,10 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "switch [-f] [-c <name>] <branch>",
         "Switch to a branch",
     ),
+    ("ls-files", "ls-files [-s] [-t] [-d] [-m] [<path>...]", "List index files"),
+    ("cat-file", "cat-file (-t|-s|-p|-e) <object>", "Show object contents"),
+    ("rm", "rm [-f] [--cached] [-r] <path>...", "Remove files from worktree and index"),
+    ("mv", "mv [-f] <source>... <destination>", "Move or rename a tracked file"),
 ];
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -70,6 +74,10 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "rev-parse" => crate::revparse::run(rest),
         "checkout" => crate::checkout::run(rest, crate::checkout::Mode::Checkout),
         "switch" => crate::checkout::run(rest, crate::checkout::Mode::Switch),
+        "ls-files" => crate::lsfiles::run(rest),
+        "cat-file" => crate::catfile::run(rest),
+        "rm" => crate::rm_mv::run_rm(rest),
+        "mv" => crate::rm_mv::run_mv(rest),
         "help" => help(rest),
         "--help" | "-h" => {
             print_usage();
