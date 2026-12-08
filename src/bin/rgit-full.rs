@@ -38,6 +38,8 @@ mod rm_mv;
 mod revparse;
 #[path = "../status.rs"]
 mod status;
+#[path = "../tag.rs"]
+mod tag;
 #[path = "../tree.rs"]
 mod tree;
 

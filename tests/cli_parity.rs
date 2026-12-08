@@ -1014,3 +1014,69 @@ fn reset_paths_match_git() {
         &pair.rgit.try_rgit(&["reset", "--soft", "--", "a.txt"]),
     );
 }
+
+#[test]
+fn tag_lifecycle_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "one\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "first"]);
+    repo.write("a.txt", "two\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "second"]);
+
+    // Lightweight + annotated tags created by rgit, verified by git.
+    assert_success("rgit tag light", &repo.try_rgit(&["tag", "light"]));
+    assert_success(
+        "rgit tag -a release -m msg HEAD~1",
+        &repo.try_rgit(&["tag", "-a", "release-1.0", "-m", "version one\n\nbody lines", "HEAD~1"]),
+    );
+    assert_success("rgit tag -a notes", &repo.try_rgit(&["tag", "-a", "notes", "-m", "annotated here"]));
+
+    for args in [
+        &["tag"][..],
+        &["tag", "-l"],
+        &["tag", "-l", "release-*"],
+        &["tag", "-l", "-n1"],
+        &["tag", "-l", "-n2"],
+        &["tag", "-l", "--points-at", "HEAD"],
+        &["tag", "-l", "--points-at", "HEAD~1"],
+        &["cat-file", "-t", "release-1.0"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    // The annotated tag object git reads back must contain our message.
+    let fsck = repo.try_git(&["fsck", "--strict"]);
+    assert_success("git fsck after tag", &fsck);
+    let shown = common::stdout(&repo.try_git(&["cat-file", "-p", "release-1.0"]));
+    assert!(shown.contains("version one"), "tag message missing: {shown}");
+    assert!(shown.contains("type commit"), "tag header missing: {shown}");
+
+    // Duplicate creation fails; -f recreates.
+    assert_failure("rgit tag light again", &repo.try_rgit(&["tag", "light"]));
+    assert_success("rgit tag -f light HEAD~1", &repo.try_rgit(&["tag", "-f", "light", "HEAD~1"]));
+    assert_same(
+        "light tag moved",
+        &repo.git_out(&["rev-parse", "light"]),
+        &repo.rgit_out(&["rev-parse", "HEAD~1"]),
+    );
+
+    // Deletion output matches git's format; verify via git list afterwards.
+    let deleted = repo.try_rgit(&["tag", "-d", "notes", "light"]);
+    assert_success("rgit tag -d", &deleted);
+    let deleted_text = common::stdout(&deleted);
+    assert!(deleted_text.contains("Deleted tag 'notes' (was "), "{deleted_text}");
+    assert!(deleted_text.contains("Deleted tag 'light' (was "), "{deleted_text}");
+    assert_same(
+        "rgit tag list after delete",
+        &repo.git_out(&["tag", "-l"]),
+        &repo.rgit_out(&["tag", "-l"]),
+    );
+    assert_failure("rgit tag -d missing", &repo.try_rgit(&["tag", "-d", "no-such-tag"]));
+    assert_failure("rgit tag bad..name", &repo.try_rgit(&["tag", "bad..name"]));
+}

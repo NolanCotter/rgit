@@ -66,6 +66,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "reset [--soft|--mixed|--hard] [-q] [<tree-ish>] [-- <path>...]",
         "Reset HEAD and index/worktree to a tree-ish",
     ),
+    (
+        "tag",
+        "tag [-l] [-n[<num>]] [--points-at <rev>] [<pattern>]",
+        "List, create, and delete tags",
+    ),
 ];
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -96,6 +101,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "diff" => crate::diff::run(rest),
         "show" => crate::show::run(rest),
         "reset" => crate::reset::run(rest),
+        "tag" => crate::tag::run(rest),
         "help" => help(rest),
         "--help" | "-h" => {
             print_usage();
