@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub(crate) const USAGE: &str = "\
-usage: rgit init [--bare] [<directory>]
+usage: rgit init [--bare] [--object-format=<format>] [<directory>]
 
 Create an empty Git repository or reinitialize an existing one.
 
@@ -12,10 +12,12 @@ Arguments:
 
 Options:
   --bare       Create a bare repository (no working tree)
+  --object-format=<format>  Object hash format: sha1 or sha256
   -h, --help   Show this help";
 
 pub fn run(args: Vec<OsString>) -> Result<()> {
     let mut bare = false;
+    let mut object_hash: Option<gix::hash::Kind> = None;
     let mut directory: Option<PathBuf> = None;
     let mut positional_only = false;
 
@@ -33,6 +35,16 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
                 Some("-h" | "--help") => {
                     println!("{USAGE}");
                     return Ok(());
+                }
+                Some(option) if option.starts_with("--object-format=") => {
+                    object_hash = Some(match &option[16..] {
+                        "sha1" => gix::hash::Kind::Sha1,
+                        "sha256" => gix::hash::Kind::Sha256,
+                        other => bail!("unknown object format `{other}`
+
+{USAGE}"),
+                    });
+                    continue;
                 }
                 Some(option) if option.starts_with('-') && option != "-" => {
                     bail!("unknown option `{option}` for `rgit init`\n\n{USAGE}");
@@ -70,7 +82,10 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
     let repo: gix::Repository = gix::ThreadSafeRepository::init_opts(
         &directory,
         kind,
-        gix::create::Options::default(),
+        gix::create::Options {
+            object_hash,
+            ..Default::default()
+        },
         open_options,
     )
     .map(Into::into)

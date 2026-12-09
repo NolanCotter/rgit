@@ -8,13 +8,16 @@ description = "Rust-native Git-compatible version control focused on small fast 
 
 [dependencies]
 anyhow = "1.0"
-gix = { version = "=0.91.0", default-features = false, features = ["sha1", "index", "excludes", "attributes", "status", "revision", "blob-diff"] }
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "index", "excludes", "attributes", "status", "revision", "blob-diff", "merge", "worktree-mutation", "sha256", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "credentials"] }
+gix-transport = { version = "=0.63.0", default-features = false, features = ["blocking-client", "http-client-reqwest-rust-tls"] }
+gix-protocol = { version = "=0.69.0", default-features = false, features = ["blocking-client"] }
 gix-index = "=0.59.0"
 gix-object = "=0.67.0"
 gix-hash = "=0.29.0"
 gix-zlib = "=0.4.1"
 gix-fs = "=1.0.0"
 bstr = "=1.13.1"
+regex = "=1.11.1"
 
 [dev-dependencies]
 tempfile = "3"

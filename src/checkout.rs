@@ -7,8 +7,8 @@
 //! files that the target would replace, matching Git's safety properties.
 //! `--force` overrides those refusals.
 //!
-//! Limitations: the `checkout -- <paths>` restore form and `checkout -`
-//! (previous branch) are not implemented yet. Clean-filter handling during
+//! `checkout -`/`switch -` resolves the previous checkout target from HEAD's reflog.
+//! Limitation: Clean-filter handling during
 //! the worktree comparison hashes raw file contents, so repositories relying
 //! on CRLF conversion or custom clean filters may see spurious refusals.
 
@@ -33,6 +33,7 @@ struct Options {
     detach: bool,
     create: Option<(String, bool)>, // (name, force-create-if-exists)
     target: Option<String>,
+    paths: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -46,16 +47,26 @@ pub fn run(args: Vec<OsString>, mode: Mode) -> Result<()> {
         Mode::Checkout => CHECKOUT_USAGE,
         Mode::Switch => SWITCH_USAGE,
     };
-    let Some(options) = parse_args(&args, mode, usage)? else {
+    let Some(mut options) = parse_args(&args, mode, usage)? else {
         println!("{usage}");
         return Ok(());
     };
 
     let repo = gix::discover(".").context("failed to discover a Git repository")?;
+    if options.target.as_deref() == Some("-") && options.paths.is_empty() {
+        options.target = Some(previous_checkout_target(&repo)?);
+    }
     crate::repo_safety::ensure_supported_repository(&repo)?;
     let Some(workdir) = repo.workdir().map(|p| p.to_owned()) else {
         bail!("this operation must be run in a work tree");
     };
+
+    if !options.paths.is_empty() {
+        if mode == Mode::Switch {
+            bail!("`switch` does not accept pathspecs");
+        }
+        return restore_paths(&repo, &workdir, &options);
+    }
 
     // Resolve the target: either an existing/new branch (symbolic HEAD) or a
     // detached commit.
@@ -284,10 +295,21 @@ pub fn run(args: Vec<OsString>, mode: Mode) -> Result<()> {
             new: target_ref,
         },
     );
+    let old_head = repo
+        .head_id()
+        .map(|id| id.detach())
+        .unwrap_or_else(|_| gix::ObjectId::null(repo.object_hash()));
+    let reflog_message = format!("checkout: moving from {from_label} to {to_label}");
     repo.edit_reference(edit).context("failed to update HEAD")?;
+    // gix does not append to HEAD's reflog for a symbolic-target update even
+    // though `RefLog::AndReference` is requested. Git does, and `checkout -`
+    // depends on those entries, so append the entry explicitly.
+    if let Ok(new_head) = repo.head_id().map(|id| id.detach()) {
+        crate::merge::append_head_reflog(&repo, old_head, new_head, &reflog_message)?;
+    }
 
     if let Target::Branch(name) = &target {
-        println!("Switched to branch '{name}'");
+        eprintln!("Switched to branch '{name}'");
     }
     let _ = std::io::stdout().flush();
     Ok(())
@@ -299,8 +321,10 @@ fn parse_args(args: &[OsString], mode: Mode, usage: &str) -> Result<Option<Optio
         detach: false,
         create: None,
         target: None,
+        paths: Vec::new(),
     };
     let mut operands: Vec<String> = Vec::new();
+    let mut saw_dashdash = false;
     let mut iter = args.iter();
     let mut parse_options = true;
     while let Some(raw) = iter.next() {
@@ -326,6 +350,7 @@ fn parse_args(args: &[OsString], mode: Mode, usage: &str) -> Result<Option<Optio
                 }
                 "--" => {
                     parse_options = false;
+                    saw_dashdash = true;
                     continue;
                 }
                 _ => {
@@ -335,30 +360,184 @@ fn parse_args(args: &[OsString], mode: Mode, usage: &str) -> Result<Option<Optio
                 }
             }
         }
-        operands.push(arg.into_owned());
+        if saw_dashdash {
+            options.paths.push(arg.into_owned());
+        } else {
+            operands.push(arg.into_owned());
+        }
     }
-    match operands.len() {
-        0 => {
-            if options.create.is_none() {
-                bail!("{usage}");
-            }
+    if !options.paths.is_empty() {
+        if options.create.is_some() {
+            bail!("`-b` cannot be used with pathspecs
+
+{usage}");
         }
-        1 => options.target = Some(operands.into_iter().next().expect("one operand")),
-        2 if options.create.is_some() => {
-            let mut iter = operands.into_iter();
-            options.target = Some(iter.nth(1).expect("second operand"));
+        if options.detach {
+            bail!("`--detach` cannot be used with pathspecs
+
+{usage}");
         }
-        _ => {
-            if !parse_options {
-                bail!("`checkout -- <paths>` (restore form) is not implemented yet");
+        match operands.len() {
+            0 => {}
+            1 => options.target = Some(operands.into_iter().next().expect("one operand")),
+            _ => bail!("{usage}"),
+        }
+    } else {
+        match operands.len() {
+            0 => {
+                if options.create.is_none() {
+                    bail!("{usage}");
+                }
             }
-            bail!("{usage}");
+            1 => options.target = Some(operands.into_iter().next().expect("one operand")),
+            2 if options.create.is_some() => {
+                let mut iter = operands.into_iter();
+                options.target = Some(iter.nth(1).expect("second operand"));
+            }
+            _ => bail!("{usage}"),
         }
     }
     if mode == Mode::Switch && options.detach && options.create.is_some() {
         bail!("`switch --detach` cannot be combined with `-c`");
     }
     Ok(Some(options))
+}
+
+fn previous_checkout_target(repo: &gix::Repository) -> Result<String> {
+    let path = repo.path().join("logs/HEAD");
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        bail!("there is no previous checkout");
+    };
+    for line in contents.lines().rev() {
+        let Some((_, message)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(movement) = message.strip_prefix("checkout: moving from ") else {
+            continue;
+        };
+        if let Some((from, _)) = movement.rsplit_once(" to ") {
+            return Ok(from.to_owned());
+        }
+    }
+    bail!("there is no previous checkout")
+}
+
+fn restore_paths(repo: &gix::Repository, workdir: &Path, options: &Options) -> Result<()> {
+    let mut index = crate::index::open_or_empty(repo)?;
+    if index
+        .entries()
+        .iter()
+        .any(|e| e.stage() != gix::index::entry::Stage::Unconflicted)
+    {
+        bail!("you have unresolved conflicts; finish the merge first");
+    }
+    let current_map = entry_map(&index);
+    let prefix = crate::index::current_prefix(repo);
+    let specs = normalize_pathspecs(&options.paths, &prefix)?;
+
+    let source_map = if let Some(spec) = options.target.as_deref() {
+        let id = repo
+            .rev_parse_single(spec)
+            .map(|id| id.detach())
+            .with_context(|| format!("invalid reference: {spec}"))?;
+        let object = repo.find_object(id).context("failed to read revision object")?;
+        let tree = object
+            .peel_to_tree()
+            .with_context(|| format!("reference is not a tree-ish: {spec}"))?;
+        entry_map(&repo.index_from_tree(&tree.id)?)
+    } else {
+        current_map.clone()
+    };
+
+    for (spec, original) in &specs {
+        if !source_map.keys().any(|path| pathspec_matches(path, spec)) {
+            bail!("error: pathspec '{original}' did not match any file(s) known to git");
+        }
+    }
+
+    let mut writes: Vec<(Vec<u8>, EntryInfo)> = source_map
+        .iter()
+        .filter(|(path, _)| specs.iter().any(|(spec, _)| pathspec_matches(path, spec)))
+        .map(|(path, entry)| (path.clone(), entry.clone()))
+        .collect();
+    writes.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Unlike a branch checkout, the pathspec restore form never deletes
+    // tracked entries that are absent from the source tree; it only writes
+    // paths that exist in the source. This is observable Git behaviour.
+    let removals: Vec<Vec<u8>> = Vec::new();
+
+    for path in &removals {
+        let full_path = workdir.join(path_bytes_to_path(path));
+        remove_worktree_path(&full_path, current_map.get(path))?;
+        prune_empty_parents(workdir, full_path.parent());
+    }
+
+    let mut stats: BTreeMap<Vec<u8>, gix::index::entry::Stat> = BTreeMap::new();
+    for (path, entry) in &writes {
+        let full_path = workdir.join(path_bytes_to_path(path));
+        write_worktree_entry(repo, &full_path, entry)?;
+        stats.insert(path.clone(), crate::index::stat_for_path(&full_path)?);
+    }
+
+    // Refresh stat information for worktree restores, and for tree restores
+    // make the affected portion of the index match the source tree exactly.
+    let mut index_changed = false;
+    for path in &removals {
+        index_changed |= crate::index::remove_entry(&mut index, path.as_slice().as_bstr());
+    }
+    for (path, entry) in &writes {
+        if options.target.is_some()
+            || current_map
+                .get(path)
+                .is_some_and(|old| old.id == entry.id && old.mode == entry.mode)
+        {
+            let stat = stats[path];
+            crate::index::upsert_entry(&mut index, path.as_slice().as_bstr(), entry.id, entry.mode, stat);
+            index_changed = true;
+        }
+    }
+    if index_changed {
+        crate::index::write_index(&mut index)?;
+    }
+    Ok(())
+}
+
+fn normalize_pathspecs(
+    args: &[String],
+    prefix: &[u8],
+) -> Result<Vec<(Vec<u8>, String)>> {
+    let mut out = Vec::new();
+    for original in args {
+        let mut text = original.as_str();
+        if text.starts_with('/') || text.contains('\0') {
+            bail!("unsupported pathspec '{original}'");
+        }
+        while let Some(rest) = text.strip_prefix("./") {
+            text = rest;
+        }
+        while text.ends_with('/') && text != "/" {
+            text = &text[..text.len() - 1];
+        }
+        if text.split('/').any(|part| part == "..") {
+            bail!("unsupported pathspec '{original}'");
+        }
+        let mut path = Vec::new();
+        if text == "." || text.is_empty() {
+            path.extend_from_slice(prefix.strip_suffix(b"/").unwrap_or(prefix));
+        } else {
+            path.extend_from_slice(prefix);
+            path.extend_from_slice(text.as_bytes());
+        }
+        out.push((path, original.clone()));
+    }
+    Ok(out)
+}
+
+fn pathspec_matches(path: &[u8], spec: &[u8]) -> bool {
+    spec.is_empty()
+        || path == spec
+        || (path.len() > spec.len() && path.starts_with(spec) && path[spec.len()] == b'/')
 }
 
 fn resolve_commit(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId> {

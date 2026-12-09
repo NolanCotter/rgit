@@ -10,9 +10,9 @@ use bstr::ByteSlice;
 /// Reject repository-level formats and extensions that rgit cannot safely
 /// operate on. This check is appropriate before reading or writing local state.
 pub fn ensure_supported_repository(repo: &gix::Repository) -> Result<()> {
-    if repo.object_hash() != gix::hash::Kind::Sha1 {
+    if !matches!(repo.object_hash(), gix::hash::Kind::Sha1 | gix::hash::Kind::Sha256) {
         bail!(
-            "unsupported repository object format {:?}: only SHA-1 repositories are supported",
+            "unsupported repository object format {:?}",
             repo.object_hash()
         );
     }
@@ -43,7 +43,7 @@ pub fn ensure_supported_repository(repo: &gix::Repository) -> Result<()> {
                 ) || (normalized == "objectformat"
                     && section
                         .value(&name)
-                        .is_some_and(|value| value.eq_ignore_ascii_case(b"sha1")))
+                        .is_some_and(|value| matches!(value.to_str_lossy().as_ref(), "sha1" | "SHA1" | "sha256" | "SHA256")))
                     || (normalized == "refstorage"
                         && section
                             .value(&name)
@@ -97,11 +97,12 @@ fn raw_index_has_link_extension(index: &gix::index::File) -> Result<bool> {
     let entries = u32::from_be_bytes(data[8..12].try_into().expect("entry count bytes")) as usize;
     let mut offset = 12usize;
     for _ in 0..entries {
-        if offset + 62 > data.len() {
+        let id_end = offset + 40 + hash_len;
+        if id_end + 2 > data.len() {
             bail!("could not inspect index entries while checking for split-index state");
         }
-        let flags = u16::from_be_bytes(data[offset + 60..offset + 62].try_into().expect("flags"));
-        let fixed_len = if flags & 0x4000 != 0 { 64 } else { 62 };
+        let flags = u16::from_be_bytes(data[id_end..id_end + 2].try_into().expect("flags"));
+        let fixed_len = 40 + hash_len + 2 + usize::from(flags & 0x4000 != 0) * 2;
         let path_start = offset + fixed_len;
         let Some(path_len) = data[path_start..].iter().position(|byte| *byte == 0) else {
             bail!("could not inspect index paths while checking for split-index state");
@@ -131,11 +132,7 @@ fn raw_index_has_link_extension(index: &gix::index::File) -> Result<bool> {
 }
 
 fn repo_hash_len(index: &gix::index::File) -> usize {
-    index
-        .entries()
-        .first()
-        .map(|entry| entry.id.kind().len_in_bytes())
-        .unwrap_or_else(|| gix::hash::Kind::Sha1.len_in_bytes())
+    index.object_hash().len_in_bytes()
 }
 
 #[cfg(test)]

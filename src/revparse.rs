@@ -137,14 +137,15 @@ fn resolve(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId> {
 /// prefix resolves unambiguously back to `id`.
 fn abbreviate(repo: &gix::Repository, id: gix::ObjectId, min_len: usize) -> String {
     let hex = id.to_string();
-    let mut len = min_len.clamp(4, 40);
-    while len < 40 {
+    let hex_len = hex.len();
+    let mut len = min_len.clamp(4, hex_len);
+    while len < hex_len {
         match repo.rev_parse_single(&hex[..len]) {
             Ok(found) if found.detach() == id => break,
             _ => len += 1,
         }
     }
-    hex[..len].to_string()
+    hex[..len.min(hex_len)].to_string()
 }
 
 #[cfg(test)]

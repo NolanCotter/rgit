@@ -295,7 +295,17 @@ fn worker_count() -> usize {
 }
 
 fn control_file_could_apply(repo: &Repo, candidates: &[Candidate], name: &[u8]) -> bool {
-    let mut dirs = BTreeSet::new();
+    let name = OsStr::new(std::str::from_utf8(name).unwrap_or(".gitattributes"));
+    let exists_in = |dir: &[u8]| {
+        let mut path = repo.workdir.clone();
+        if !dir.is_empty() {
+            path = path.join(path_from_rel(Path::new(""), dir));
+        }
+        path.join(name).symlink_metadata().is_ok()
+    };
+    if exists_in(b"") {
+        return true;
+    }
     for cand in candidates {
         let mut dir = Vec::new();
         let mut components = cand.rel.split(|byte| *byte == b'/').peekable();
@@ -307,21 +317,12 @@ fn control_file_could_apply(repo: &Repo, candidates: &[Candidate], name: &[u8]) 
                 dir.push(b'/');
             }
             dir.extend_from_slice(component);
-            dirs.insert(dir.clone());
+            if exists_in(&dir) {
+                return true;
+            }
         }
-        dirs.insert(Vec::new());
     }
-    dirs.into_iter().any(|dir| {
-        let mut path = repo.workdir.clone();
-        if !dir.is_empty() {
-            path = path.join(path_from_rel(Path::new(""), &dir));
-        }
-        path.join(OsStr::new(
-            std::str::from_utf8(name).unwrap_or(".gitattributes"),
-        ))
-        .symlink_metadata()
-        .is_ok()
-    })
+    false
 }
 
 fn scan_root_parallel(root: &Path) -> Result<Vec<Candidate>, String> {
@@ -684,7 +685,7 @@ fn prepare_root_fused(root: &Path) -> Result<Option<Vec<(IndexEntry, PreparedBlo
             }
         }
     }
-    all.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    all.sort_unstable_by(|a, b| a.0.path.cmp(&b.0.path));
     Ok(Some(all))
 }
 
@@ -1107,7 +1108,10 @@ fn fast_batch(ops: &[FastBatchOp]) -> Result<bool, String> {
     let (author_name, author_email) = identity("author", &repo)?;
     let (committer_name, committer_email) = identity("committer", &repo)?;
     let mut objects = Vec::new();
-    let mut final_tree_cache = None;
+    // Tree cache of the last commit plus the paths changed since, so each
+    // commit only re-hashes the subtrees it actually touched.
+    let mut tree_state: Option<CacheNode> = None;
+    let mut dirty_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut reflog_lines = Vec::new();
     let mut output_lines = Vec::new();
     let mut head_commit = head.commit;
@@ -1146,6 +1150,12 @@ fn fast_batch(ops: &[FastBatchOp]) -> Result<bool, String> {
                     objects.push(blob);
                     entries.push(entry);
                 }
+                if tree_state.is_some() {
+                    // Every entry is new relative to the cached tree.
+                    for entry in &entries {
+                        dirty_paths.insert(entry.path.clone());
+                    }
+                }
                 // Hand the bulk blobs to a background pack thread; tree
                 // building for the following commits overlaps with it.
                 if bulk.pack.is_none() && objects.len() >= 128 {
@@ -1175,12 +1185,19 @@ fn fast_batch(ops: &[FastBatchOp]) -> Result<bool, String> {
                     Ok(position) => entries[position] = entry,
                     Err(position) => entries.insert(position, entry),
                 }
+                dirty_paths.insert(rel.clone());
             }
             FastBatchOp::Commit {
                 messages,
                 allow_empty,
             } => {
-                let (tree_cache, mut tree_objects) = write_full_tree(&repo.gitdir, &entries, true)?;
+                let (tree_cache, mut tree_objects) = write_full_tree_reuse(
+                    &repo.gitdir,
+                    &entries,
+                    true,
+                    tree_state.as_ref(),
+                    &dirty_paths,
+                )?;
                 let tree = tree_cache.id;
                 if !*allow_empty && parent_tree == Some(tree) {
                     return Err("nothing to commit, working tree clean".to_owned());
@@ -1249,7 +1266,8 @@ fn fast_batch(ops: &[FastBatchOp]) -> Result<bool, String> {
                 ));
                 head_commit = Some(commit_id);
                 parent_tree = Some(tree);
-                final_tree_cache = Some(tree_cache);
+                tree_state = Some(tree_cache);
+                dirty_paths.clear();
             }
         }
     }
@@ -1271,7 +1289,7 @@ fn fast_batch(ops: &[FastBatchOp]) -> Result<bool, String> {
 
     // Reuse the cache node from the final commit; it already represents the
     // final index exactly and avoids hashing the whole tree a second time.
-    let final_tree_cache = match final_tree_cache {
+    let final_tree_cache = match tree_state {
         Some(cache) => cache,
         None => write_full_tree(&repo.gitdir, &entries, true)?.0,
     };
@@ -1443,7 +1461,7 @@ pub fn add(args: &[OsString]) -> HotResult {
             Err(err) => return Err(format!("stat {}: {err}", abs.display())),
         }
     }
-    candidates.sort_by(|a, b| a.rel.cmp(&b.rel));
+    candidates.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
     candidates.dedup_by(|a, b| a.rel == b.rel);
     let control_in_scan = candidates.iter().any(|cand| {
         cand.rel
@@ -1538,6 +1556,7 @@ fn component_count(path: &[u8]) -> usize {
     path.iter().filter(|byte| **byte == b'/').count() + 1
 }
 
+#[derive(Clone)]
 struct CacheNode {
     name: Vec<u8>,
     id: Oid,
@@ -1567,14 +1586,28 @@ fn cache_extension(root: &CacheNode) -> Vec<u8> {
     out
 }
 
-fn write_tree_recursive(
+/// Write the tree for `entries` below `prefix`, reusing `old` subtrees that
+/// contain no path from `dirty`: unchanged directories are neither
+/// re-serialized nor re-hashed. `prefix` accumulates the current directory
+/// path (with a trailing `/`) so each node can decide whether a changed path
+/// lies under it.
+#[allow(clippy::too_many_arguments)]
+fn write_tree_recursive_reuse(
     gitdir: &Path,
     entries: &[IndexEntry],
     depth: usize,
     name: &[u8],
     objects: &mut Vec<PreparedBlob>,
     batch_objects: bool,
+    old: Option<&CacheNode>,
+    dirty: &BTreeSet<Vec<u8>>,
+    prefix: &mut Vec<u8>,
 ) -> Result<CacheNode, String> {
+    if let Some(old) = old
+        && !dirty.iter().any(|path| path.starts_with(prefix))
+    {
+        return Ok((*old).clone());
+    }
     let mut data = Vec::new();
     let mut index = 0usize;
     let mut count = 0usize;
@@ -1605,14 +1638,27 @@ fn write_tree_recursive(
         {
             end += 1;
         }
-        let child = write_tree_recursive(
+        let old_child = old.and_then(|node| {
+            node.children
+                .binary_search_by(|child| child.name.as_slice().cmp(component))
+                .ok()
+                .map(|position| &node.children[position])
+        });
+        let prefix_len = prefix.len();
+        prefix.extend_from_slice(component);
+        prefix.push(b'/');
+        let child = write_tree_recursive_reuse(
             gitdir,
             &entries[index..end],
             depth + 1,
             component,
             objects,
             batch_objects,
+            old_child,
+            dirty,
+            prefix,
         )?;
+        prefix.truncate(prefix_len);
         data.extend_from_slice(b"40000 ");
         data.extend_from_slice(component);
         data.push(0);
@@ -1642,8 +1688,29 @@ fn write_full_tree(
     entries: &[IndexEntry],
     batch_objects: bool,
 ) -> Result<(CacheNode, Vec<PreparedBlob>), String> {
+    write_full_tree_reuse(gitdir, entries, batch_objects, None, &BTreeSet::new())
+}
+
+fn write_full_tree_reuse(
+    gitdir: &Path,
+    entries: &[IndexEntry],
+    batch_objects: bool,
+    old: Option<&CacheNode>,
+    dirty: &BTreeSet<Vec<u8>>,
+) -> Result<(CacheNode, Vec<PreparedBlob>), String> {
     let mut objects = Vec::new();
-    let root = write_tree_recursive(gitdir, entries, 0, b"", &mut objects, batch_objects)?;
+    let mut prefix = Vec::new();
+    let root = write_tree_recursive_reuse(
+        gitdir,
+        entries,
+        0,
+        b"",
+        &mut objects,
+        batch_objects,
+        old,
+        dirty,
+        &mut prefix,
+    )?;
     Ok((root, objects))
 }
 

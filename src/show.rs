@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 
-const USAGE: &str = "usage: rgit show [--stat|--name-only|--name-status] [-U<n>] [<rev>] [-- <path>...]";
+const USAGE: &str = "usage: rgit show [--stat|--name-only|--name-status] [-U<n>] [-M[<n>]|-C[<n>]|-B[<n>[/<m>]]|--no-renames] [<rev>] [-- <path>...]";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Output {
@@ -28,6 +28,7 @@ enum Output {
 struct Options {
     output: Output,
     context: u32,
+    rename_ops: Vec<crate::diff::RenameOp>,
     rev: Option<String>,
     paths: Vec<Vec<u8>>,
 }
@@ -39,6 +40,7 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
     };
     let repo = gix::discover(".").context("failed to discover a Git repository")?;
     crate::repo_safety::ensure_supported_repository(&repo)?;
+    let rename_options = crate::diff::resolve_rename_options(&repo, &options.rename_ops)?;
     let spec = options.rev.as_deref().unwrap_or("HEAD");
     let prefix = crate::index::current_prefix(&repo);
     let pathspecs: Vec<Vec<u8>> = options
@@ -61,28 +63,48 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
         .with_context(|| format!("invalid object name '{spec}'"))?;
     let object = repo.find_object(id)?;
     let mut stdout = std::io::stdout().lock();
-    match object.kind {
+    let mut warning: Option<String> = None;
+    let result = match object.kind {
         gix::object::Kind::Blob => {
             stdout.write_all(&object.data)?;
             Ok(())
         }
-        gix::object::Kind::Tree => write_tree_listing(&object.data, spec, &mut stdout),
+        gix::object::Kind::Tree => {
+            write_tree_listing(&object.data, object.id.kind(), spec, &mut stdout)
+        }
         gix::object::Kind::Tag => {
             write_tag_header(&object.data, &mut stdout)?;
             let commit = object.peel_to_commit().context("tag does not point to a commit")?;
-            write_commit(&repo, commit.id, &options, &pathspecs, &mut stdout)
+            warning = write_commit(
+                &repo,
+                commit.id,
+                &options,
+                &rename_options,
+                &pathspecs,
+                &mut stdout,
+            )?;
+            Ok(())
         }
-        gix::object::Kind::Commit => write_commit(&repo, id, &options, &pathspecs, &mut stdout),
+        gix::object::Kind::Commit => {
+            warning = write_commit(&repo, id, &options, &rename_options, &pathspecs, &mut stdout)?;
+            Ok(())
+        }
+    };
+    drop(stdout);
+    if let Some(warning) = warning {
+        eprint!("{warning}");
     }
+    result
 }
 
 fn write_commit(
     repo: &gix::Repository,
     commit_id: gix::ObjectId,
     options: &Options,
+    rename_options: &crate::diff::ResolvedRenameOptions,
     pathspecs: &[Vec<u8>],
     out: &mut dyn Write,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let object = repo.find_object(commit_id)?;
     let commit = object
         .peel_to_commit()
@@ -126,24 +148,23 @@ fn write_commit(
         // Merge commit: Git prints no diff by default, just a blank line
         // after the message.
         writeln!(out)?;
-        return Ok(());
+        return Ok(None);
     }
     let after_map = crate::diff::tree_map_for_spec(repo, &commit_id.to_string())?;
     let before_map: BTreeMap<Vec<u8>, (gix::ObjectId, gix::index::entry::Mode)> = match parents.first() {
         Some(parent) => crate::diff::tree_map_for_spec(repo, &parent.to_string())?,
         None => BTreeMap::new(),
     };
-    let mut changes = crate::diff::changes_between_maps(repo, &before_map, &after_map)?;
-    if !pathspecs.is_empty() {
-        changes.retain(|c| {
-            pathspecs.iter().any(|s| path_matches(&c.path, s))
-                || c.old_path
-                    .as_ref()
-                    .is_some_and(|old| pathspecs.iter().any(|s| path_matches(old, s)))
-        });
-    }
+    // Pathspecs filter each side before rename detection, as in Git.
+    let (changes, warning) = crate::diff::changes_between_maps_with_options(
+        repo,
+        &before_map,
+        &after_map,
+        pathspecs,
+        rename_options,
+    )?;
     if changes.is_empty() {
-        return Ok(());
+        return Ok(warning);
     }
     writeln!(out)?;
     match options.output {
@@ -156,7 +177,7 @@ fn write_commit(
         Output::NameOnly => crate::diff::write_name_output(&changes, false, out)?,
         Output::NameStatus => crate::diff::write_name_output(&changes, true, out)?,
     }
-    Ok(())
+    Ok(warning)
 }
 
 fn write_tag_header(data: &[u8], out: &mut dyn Write) -> Result<()> {
@@ -214,9 +235,9 @@ fn parse_offset(text: &str) -> Option<i32> {
     Some(sign * (hours * 60 + minutes))
 }
 
-fn write_tree_listing(data: &[u8], spec: &str, out: &mut dyn Write) -> Result<()> {
+fn write_tree_listing(data: &[u8], hash: gix::hash::Kind, spec: &str, out: &mut dyn Write) -> Result<()> {
     // `git show <tree>` prints `tree <rev>`, a blank line, then entry names.
-    let tree = gix_object::TreeRef::from_bytes(data, gix::hash::Kind::Sha1)
+    let tree = gix_object::TreeRef::from_bytes(data, hash)
         .context("corrupt tree object")?;
     writeln!(out, "tree {spec}")?;
     writeln!(out)?;
@@ -224,12 +245,6 @@ fn write_tree_listing(data: &[u8], spec: &str, out: &mut dyn Write) -> Result<()
         writeln!(out, "{}", entry.filename)?;
     }
     Ok(())
-}
-
-fn path_matches(path: &[u8], spec: &[u8]) -> bool {
-    spec.is_empty()
-        || path == spec
-        || (path.len() > spec.len() && &path[..spec.len()] == spec && path[spec.len()] == b'/')
 }
 
 /// Format a signature time the way Git's default date format does, e.g.
@@ -277,11 +292,13 @@ fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
     let mut options = Options {
         output: Output::Patch,
         context: 3,
+        rename_ops: Vec::new(),
         rev: None,
         paths: Vec::new(),
     };
     let mut parse_options = true;
-    for raw in args {
+    let mut iter = args.iter();
+    while let Some(raw) = iter.next() {
         let arg = raw.to_string_lossy();
         if parse_options {
             match arg.as_ref() {
@@ -299,12 +316,71 @@ fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
                         options.context = parse_context(rest)?;
                         continue;
                     }
-                    if let Some(rest) = arg.strip_prefix("-U") {
-                        options.context = parse_context(rest)?;
+                    if let Some(result) =
+                        crate::diff::parse_rename_long_option(&arg, &mut options.rename_ops)
+                    {
+                        result?;
                         continue;
                     }
                     if arg.starts_with('-') && arg.len() > 1 {
-                        bail!("unsupported show argument `{arg}`\n\n{USAGE}");
+                        let token = &arg[1..];
+                        let mut consumed = false;
+                        for (pos, ch) in token.char_indices() {
+                            let rest = &token[pos + ch.len_utf8()..];
+                            match ch {
+                                'h' => return Ok(None),
+                                'p' => options.output = Output::Patch,
+                                'U' => {
+                                    options.context = parse_context(rest)?;
+                                    consumed = true;
+                                    break;
+                                }
+                                'M' => {
+                                    options
+                                        .rename_ops
+                                        .push(crate::diff::find_renames_op(rest)?);
+                                    consumed = true;
+                                    break;
+                                }
+                                'C' => {
+                                    options
+                                        .rename_ops
+                                        .push(crate::diff::find_copies_op(rest)?);
+                                    consumed = true;
+                                    break;
+                                }
+                                'B' => {
+                                    options
+                                        .rename_ops
+                                        .push(crate::diff::break_rewrites_op(rest)?);
+                                    consumed = true;
+                                    break;
+                                }
+                                'l' => {
+                                    let value = if rest.is_empty() {
+                                        iter.next()
+                                            .map(|v| v.to_string_lossy().into_owned())
+                                            .ok_or_else(|| anyhow!("option `l` requires a value"))?
+                                    } else {
+                                        rest.to_owned()
+                                    };
+                                    options
+                                        .rename_ops
+                                        .push(crate::diff::RenameOp::RenameLimit(
+                                            parse_rename_limit(&value)?,
+                                        ));
+                                    consumed = true;
+                                    break;
+                                }
+                                _ => {
+                                    bail!("unsupported show argument `{arg}`\n\n{USAGE}");
+                                }
+                            }
+                        }
+                        if !consumed && token.is_empty() {
+                            push_operand(&mut options, &arg);
+                        }
+                        continue;
                     }
                     push_operand(&mut options, &arg);
                 }
@@ -314,6 +390,12 @@ fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
         }
     }
     Ok(Some(options))
+}
+
+fn parse_rename_limit(value: &str) -> Result<i64> {
+    value
+        .parse::<i64>()
+        .map_err(|_| anyhow!("invalid rename limit `{value}`"))
 }
 
 fn push_operand(options: &mut Options, arg: &str) {

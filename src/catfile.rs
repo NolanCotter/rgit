@@ -3,11 +3,11 @@
 //! Supports `-t` (type), `-s` (size), `-p` (pretty-printed contents: raw
 //! blobs, `ls-tree`-style tree listings, raw commits/tags) and `-e` (existence
 //! check via exit code), plus the legacy form `cat-file <type> <object>`.
-//! `--batch` and `--batch-check` are not implemented yet.
+//! `--batch` and `--batch-check` stream object metadata/content for newline-delimited object names on stdin.
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{BufRead, Write};
 
 const USAGE: &str = "usage: rgit cat-file (-t|-s|-p|-e) <object> | cat-file <type> <object>";
 
@@ -20,6 +20,16 @@ enum Mode {
 }
 
 pub fn run(args: Vec<OsString>) -> Result<()> {
+    if args.len() == 1 && args[0].to_string_lossy() == "--batch" {
+        let repo = gix::discover(".").context("failed to discover a Git repository")?;
+        crate::repo_safety::ensure_supported_repository(&repo)?;
+        return batch(&repo, true);
+    }
+    if args.len() == 1 && args[0].to_string_lossy() == "--batch-check" {
+        let repo = gix::discover(".").context("failed to discover a Git repository")?;
+        crate::repo_safety::ensure_supported_repository(&repo)?;
+        return batch(&repo, false);
+    }
     let Some(parsed) = parse_args(&args)? else {
         println!("{USAGE}");
         return Ok(());
@@ -56,7 +66,7 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
         Mode::Size => writeln!(stdout, "{}", object.data.len()).map_err(Into::into),
         Mode::Pretty => {
             if object.kind == gix::object::Kind::Tree {
-                write_tree(&object.data, &mut stdout)
+                write_tree(&object.data, object.id.kind(), &mut stdout)
             } else {
                 stdout.write_all(&object.data)?;
                 // Blobs are printed verbatim (no newline added); commits and
@@ -65,6 +75,39 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
             }
         }
     }
+}
+
+fn batch(repo: &gix::Repository, include_contents: bool) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().split(b'\n') {
+        let spec = line?;
+        if spec.is_empty() {
+            continue;
+        }
+        let spec_text = String::from_utf8_lossy(&spec);
+        let object = repo
+            .rev_parse_single(spec_text.as_ref())
+            .ok()
+            .and_then(|id| repo.find_object(id.detach()).ok());
+        let Some(object) = object else {
+            writeln!(stdout, "{spec_text} missing")?;
+            continue;
+        };
+        writeln!(
+            stdout,
+            "{} {} {}",
+            object.id,
+            kind_name(object.kind),
+            object.data.len()
+        )?;
+        if include_contents {
+            stdout.write_all(&object.data)?;
+            stdout.write_all(b"\n")?;
+        }
+    }
+    stdout.flush()?;
+    Ok(())
 }
 
 struct Parsed {
@@ -141,9 +184,9 @@ fn kind_name(kind: gix::object::Kind) -> &'static str {
     }
 }
 
-fn write_tree(data: &[u8], out: &mut dyn Write) -> Result<()> {
+fn write_tree(data: &[u8], hash: gix::hash::Kind, out: &mut dyn Write) -> Result<()> {
     let tree =
-        gix_object::TreeRef::from_bytes(data, gix::hash::Kind::Sha1).context("corrupt tree object")?;
+        gix_object::TreeRef::from_bytes(data, hash).context("corrupt tree object")?;
     for entry in tree.entries {
         let kind = if entry.mode.is_tree() {
             "tree"

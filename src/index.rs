@@ -243,9 +243,9 @@ pub fn stat_for_path(path: &std::path::Path) -> anyhow::Result<gix::index::entry
     Ok(stat)
 }
 
-/// Compute the blob object id for `contents` (SHA-1, the only supported hash).
-pub(crate) fn blob_object_id(contents: &[u8]) -> gix::ObjectId {
-    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+/// Compute the blob object id for `contents` using the repository object hash.
+pub(crate) fn blob_object_id(contents: &[u8], kind: gix::hash::Kind) -> gix::ObjectId {
+    let mut hasher = gix::hash::hasher(kind);
     hasher.update(format!("blob {}\0", contents.len()).as_bytes());
     hasher.update(contents);
     let digest = hasher
@@ -328,7 +328,7 @@ pub(crate) fn worktree_entry_matches(
         }
         use std::os::unix::ffi::OsStrExt;
         return match std::fs::read_link(&full) {
-            Ok(target) => blob_object_id(target.as_os_str().as_bytes()) == id,
+            Ok(target) => blob_object_id(target.as_os_str().as_bytes(), id.kind()) == id,
             Err(_) => false,
         };
     }
@@ -344,7 +344,7 @@ pub(crate) fn worktree_entry_matches(
         }
     }
     match std::fs::read(&full) {
-        Ok(bytes) => blob_object_id(&bytes) == id,
+        Ok(bytes) => blob_object_id(&bytes, id.kind()) == id,
         Err(_) => false,
     }
 }

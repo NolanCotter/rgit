@@ -24,7 +24,7 @@ if [[ -z $cargo ]]; then
 fi
 
 "$cargo" build --release --bin rgit-full
-"$cargo" rustc --release --bin rgit -- -C link-arg=-no-pie
+"$cargo" rustc --release --bin rgit -- -C opt-level=z -C link-arg=-no-pie
 
 binary=$crate_dir/target/release/rgit
 remove=()

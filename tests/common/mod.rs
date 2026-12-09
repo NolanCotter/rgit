@@ -179,6 +179,20 @@ impl TestRepo {
         run("git", dir, &self.home, args)
     }
 
+    pub fn try_rgit_in(&self, dir: &Path, args: &[&str]) -> Output {
+        run(rgit_bin(), dir, &self.home, args)
+    }
+
+    /// Run system git with binary stdin.
+    pub fn try_git_input(&self, args: &[&str], input: &[u8]) -> Output {
+        run_input("git", &self.work, &self.home, args, input)
+    }
+
+    /// Run rgit with binary stdin.
+    pub fn try_rgit_input(&self, args: &[&str], input: &[u8]) -> Output {
+        run_input(rgit_bin(), &self.work, &self.home, args, input)
+    }
+
     /// Run `rgit batch` with a binary command stream.
     pub fn try_rgit_batch(&self, input: &[u8]) -> Output {
         run_input(rgit_bin(), &self.work, &self.home, &["batch"], input)
@@ -291,4 +305,46 @@ impl Pair {
             &self.rgit.git_out(git_args),
         );
     }
+}
+
+/// Canonicalize remote-tracking messages whose wording (and punctuation)
+/// changes between Git releases, so both tools can be compared on meaning.
+/// Every other line is preserved verbatim.
+pub fn normalize_remote_messages(text: &str) -> String {
+    let trailing = text.ends_with('\n');
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("refs/") && trimmed.contains("dangling") {
+            let ref_name = trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or("refs")
+                .trim_end_matches(',');
+            out.push(format!("DANGLING {ref_name}"));
+            continue;
+        }
+        if line.starts_with('\'') && line.contains("origin/HEAD") {
+            // 'origin/HEAD' has changed from 'x' and now points to 'y'
+            // 'origin/HEAD' is unchanged and points to 'y'
+            // 'origin/HEAD' is now created and points to 'y'
+            let target = line
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_matches(|c| c == '\'' || c == '"');
+            out.push(format!("origin/HEAD -> {target}"));
+            continue;
+        }
+        if let Some(target) = line.strip_prefix("origin/HEAD set to ") {
+            out.push(format!("origin/HEAD -> {target}"));
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    let mut result = out.join("\n");
+    if trailing {
+        result.push('\n');
+    }
+    result
 }

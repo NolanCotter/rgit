@@ -3,9 +3,10 @@
 //! Supports the default listing plus `-s/--stage`, `-t/--tag`,
 //! `-d/--deleted`, `-m/--modified` and `-z`. Pathspec arguments (files or
 //! directories, relative to the current directory) restrict the listing.
-//! `--others` (untracked files) is not implemented yet.
+//! `--others`, and `--exclude-standard` for untracked files.
 
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write;
 
@@ -16,6 +17,9 @@ struct Options {
     tag: bool,
     deleted: bool,
     modified: bool,
+    others: bool,
+    cached: bool,
+    exclude_standard: bool,
     nul: bool,
     paths: Vec<Vec<u8>>,
 }
@@ -36,6 +40,34 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
     let index = crate::index::open_or_empty(&repo)?;
     let mut stdout = std::io::stdout().lock();
 
+    let include_index = !options.others
+        || options.cached
+        || options.stage
+        || options.deleted
+        || options.modified;
+    if options.others {
+        let others = if options.exclude_standard {
+            collect_untracked_exclude_standard(&repo)?
+        } else {
+            scan_all_untracked(&workdir, &index)?
+        };
+        for path in others {
+            if !options.paths.is_empty() && !path_matches(&path, &options.paths) {
+                continue;
+            }
+            let mut line = Vec::new();
+            if options.tag {
+                line.extend_from_slice(b"? ");
+            }
+            line.extend_from_slice(&path);
+            line.push(if options.nul { 0 } else { b'\n' });
+            stdout.write_all(&line)?;
+        }
+    }
+    if !include_index {
+        return Ok(());
+    }
+
     for entry in index.entries() {
         let path: &[u8] = entry.path(&index);
         if !options.paths.is_empty() && !path_matches(path, &options.paths) {
@@ -47,48 +79,129 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
             .is_ok();
         let modified = exists
             && !crate::index::worktree_entry_matches(&workdir, path, entry.id, entry.mode);
-        // Git's `-m` includes deleted files; `-d` shows only deleted ones.
-        if options.deleted && options.modified {
-            if exists && !modified {
-                continue;
-            }
-        } else if options.deleted {
-            if exists {
-                continue;
-            }
-        } else if options.modified && exists && !modified {
-            continue;
-        }
-
-        let mut line: Vec<u8> = Vec::new();
-        if options.tag {
-            // Git only shows R/M letters when -d/-m are also given.
-            let letter = if !exists && options.deleted {
-                b'R'
-            } else if (modified || !exists) && options.modified {
-                b'M'
-            } else {
-                b'H'
+        // Deleted and modified are independent output filters in Git. With
+        // both flags a deleted file is printed twice: once as removed and once
+        // as changed. With neither flag every index entry is printed as cached.
+        for filter in [None, Some(true), Some(false)] {
+            let letter = match filter {
+                None => {
+                    if options.deleted || options.modified {
+                        continue;
+                    }
+                    b'H'
+                }
+                Some(true) => {
+                    if !options.deleted || exists {
+                        continue;
+                    }
+                    b'R'
+                }
+                Some(false) => {
+                    if !options.modified || (exists && !modified) {
+                        continue;
+                    }
+                    b'C'
+                }
             };
-            line.push(letter);
-            line.push(b' ');
+
+            let mut line: Vec<u8> = Vec::new();
+            if options.tag {
+                line.push(letter);
+                line.push(b' ');
+            }
+            if options.stage {
+                line.extend_from_slice(
+                    format!(
+                        "{:06o} {} {}\t",
+                        mode_value(entry.mode),
+                        entry.id,
+                        stage_number(entry.stage())
+                    )
+                    .as_bytes(),
+                );
+            }
+            line.extend_from_slice(path);
+            line.push(if options.nul { 0 } else { b'\n' });
+            stdout.write_all(&line)?;
         }
-        if options.stage {
-            line.extend_from_slice(
-                format!(
-                    "{:06o} {} {}\t",
-                    mode_value(entry.mode),
-                    entry.id,
-                    stage_number(entry.stage())
-                )
-                .as_bytes(),
-            );
-        }
-        line.extend_from_slice(path);
-        line.push(if options.nul { 0 } else { b'\n' });
-        stdout.write_all(&line)?;
     }
     Ok(())
+}
+
+fn scan_all_untracked(
+    workdir: &std::path::Path,
+    index: &gix::index::File,
+) -> Result<BTreeSet<Vec<u8>>> {
+    let tracked: BTreeSet<Vec<u8>> = index
+        .entries()
+        .iter()
+        .map(|entry| entry.path(index).to_vec())
+        .collect();
+    let mut out = BTreeSet::new();
+    scan_untracked_dir(workdir, b"", &tracked, &mut out)?;
+    Ok(out)
+}
+
+fn scan_untracked_dir(
+    dir: &std::path::Path,
+    prefix: &[u8],
+    tracked: &BTreeSet<Vec<u8>>,
+    out: &mut BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let name = os_bytes(&entry.file_name());
+        if name == b".git" {
+            continue;
+        }
+        let mut rel = prefix.to_vec();
+        if !rel.is_empty() {
+            rel.push(b'/');
+        }
+        rel.extend_from_slice(&name);
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
+        if kind.is_dir() {
+            scan_untracked_dir(&entry.path(), &rel, tracked, out)?;
+        } else if (kind.is_file() || kind.is_symlink()) && !tracked.contains(&rel) {
+            out.insert(rel);
+        }
+    }
+    Ok(())
+}
+
+fn collect_untracked_exclude_standard(repo: &gix::Repository) -> Result<BTreeSet<Vec<u8>>> {
+    use bstr::ByteSlice;
+    let patterns: Vec<bstr::BString> = Vec::new();
+    let iter = repo
+        .status(gix::progress::Discard)
+        .context("failed to initialize status")?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .index_worktree_rewrites(None)
+        .into_iter(patterns)?;
+    let mut out = BTreeSet::new();
+    for item in iter {
+        if let gix::status::Item::IndexWorktree(item) = item.context("failed to scan worktree")?
+            && item.summary() == Some(gix::status::index_worktree::iter::Summary::Added)
+        {
+            out.insert(item.rela_path().as_bytes().to_vec());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn os_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn os_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    value.to_string_lossy().as_bytes().to_vec()
 }
 
 fn stage_number(stage: gix::index::entry::Stage) -> u8 {
@@ -127,6 +240,9 @@ fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
         tag: false,
         deleted: false,
         modified: false,
+        others: false,
+        cached: false,
+        exclude_standard: false,
         nul: false,
         paths: Vec::new(),
     };
@@ -147,7 +263,9 @@ fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
                             "--tag" => options.tag = true,
                             "--deleted" => options.deleted = true,
                             "--modified" => options.modified = true,
-                            "--others" => bail!("`ls-files --others` is not implemented yet"),
+                            "--others" => options.others = true,
+                            "--cached" => options.cached = true,
+                            "--exclude-standard" => options.exclude_standard = true,
                             _ => bail!("unsupported ls-files argument `{arg}`\n\n{USAGE}"),
                         }
                         continue;
@@ -159,6 +277,8 @@ fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
                                 't' => options.tag = true,
                                 'd' => options.deleted = true,
                                 'm' => options.modified = true,
+                                'o' => options.others = true,
+                                'c' => options.cached = true,
                                 'z' => options.nul = true,
                                 _ => bail!("unsupported ls-files flag `-{ch}`\n\n{USAGE}"),
                             }
@@ -217,7 +337,7 @@ mod tests {
         assert_eq!(opts.paths, [b"-weird".to_vec()]);
 
         assert!(parse_args(&args(&["--bogus"])).is_err());
-        assert!(parse_args(&args(&["--others"])).is_err());
+        assert!(parse_args(&args(&["--others"])).unwrap().expect("opts").others);
         assert!(parse_args(&args(&["--help"])).unwrap().is_none());
     }
 

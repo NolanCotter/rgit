@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{Pair, TestRepo, assert_failure, assert_same, assert_success};
+use common::{normalize_remote_messages, Pair, TestRepo, assert_failure, assert_same, assert_success, stderr, stdout};
 
 fn batch_command(script: &mut Vec<u8>, words: &[&str]) {
     for word in words {
@@ -590,7 +590,7 @@ fn checkout_refuses_to_overwrite_local_changes() {
     );
     assert_same("detached HEAD is base", &base_id, &repo.git_ok(&["rev-parse", "HEAD"]));
     assert!(
-        repo.try_git(&["symbolic-ref", "-q", "HEAD"]).status.success() == false,
+        !repo.try_git(&["symbolic-ref", "-q", "HEAD"]).status.success(),
         "HEAD should be detached"
     );
 }
@@ -618,6 +618,68 @@ fn checkout_b_creates_and_switches() {
     assert_failure("rgit checkout -b topic again", &repo.try_rgit(&["checkout", "-b", "topic"]));
 }
 
+fn checkout_paths_fixture(repo: &TestRepo) {
+    repo.write("a.txt", "one\n");
+    repo.write("dir/keep.txt", "keep one\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "first"]);
+    repo.write("a.txt", "two\n");
+    repo.write("dir/new.txt", "new two\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "second"]);
+}
+
+#[test]
+fn checkout_paths_restore_matches_git() {
+    let pair = Pair::new();
+    pair.both(checkout_paths_fixture);
+
+    // `checkout -- path` restores worktree content from the index, not HEAD.
+    pair.both(|repo| {
+        repo.write("a.txt", "dirty worktree\n");
+    });
+    let git_out = pair.git.git_out(&["checkout", "--", "a.txt"]);
+    let rgit_out = pair.rgit.rgit_out(&["checkout", "--", "a.txt"]);
+    assert_same("checkout -- path stdout", &git_out, &rgit_out);
+    pair.assert_parity("status after worktree restore", &["status", "--porcelain"]);
+    assert_same("restored index content", "two\n", &pair.rgit.read("a.txt"));
+
+    // If the index itself is changed, the same command restores that staged
+    // content rather than the committed content.
+    pair.both(|repo| {
+        repo.write("a.txt", "staged contents\n");
+        repo.git_ok(&["add", "a.txt"]);
+        repo.write("a.txt", "unstaged contents\n");
+    });
+    pair.git.git_ok(&["checkout", "--", "a.txt"]);
+    pair.rgit.rgit_ok(&["checkout", "--", "a.txt"]);
+    pair.assert_parity("status after staged restore", &["status", "--porcelain"]);
+    assert_same("staged contents restored", "staged contents\n", &pair.rgit.read("a.txt"));
+
+    // A tree-ish plus pathspec updates both index and worktree for that path.
+    let git_out = pair.git.git_out(&["checkout", "HEAD~1", "--", "a.txt"]);
+    let rgit_out = pair.rgit.rgit_out(&["checkout", "HEAD~1", "--", "a.txt"]);
+    assert_same("checkout tree -- path stdout", &git_out, &rgit_out);
+    pair.assert_parity("status after tree path restore", &["status", "--porcelain"]);
+    pair.assert_parity("index after tree path restore", &["ls-files", "-s"]);
+    assert_same("tree contents restored", "one\n", &pair.rgit.read("a.txt"));
+
+    // Directory pathspecs restore matching tree entries but do not delete
+    // tracked files absent from the source tree.
+    let git_out = pair.git.git_out(&["checkout", "HEAD~1", "--", "dir"]);
+    let rgit_out = pair.rgit.rgit_out(&["checkout", "HEAD~1", "--", "dir"]);
+    assert_same("checkout tree -- dir stdout", &git_out, &rgit_out);
+    pair.assert_parity("status after tree dir restore", &["status", "--porcelain"]);
+    pair.assert_parity("index after tree dir restore", &["ls-files", "-s"]);
+    assert!(pair.rgit.path_of("dir/new.txt").exists());
+
+    // Missing pathspecs fail in both implementations.
+    assert_failure(
+        "rgit checkout missing pathspec",
+        &pair.rgit.try_rgit(&["checkout", "--", "missing.txt"]),
+    );
+}
+
 #[test]
 fn ls_files_matches_git() {
     let repo = TestRepo::new();
@@ -632,6 +694,12 @@ fn ls_files_matches_git() {
     repo.remove("sub/inner.txt");
     repo.write("staged.txt", "staged\n");
     repo.git_ok(&["add", "staged.txt"]);
+    // Untracked files exercise both forms of `--others`; ignored.txt is
+    // omitted only with --exclude-standard.
+    repo.write("untracked.txt", "untracked\n");
+    repo.write("sub/untracked-inner.txt", "inner untracked\n");
+    repo.write(".gitignore", "ignored.txt\n");
+    repo.write("ignored.txt", "ignored\n");
 
     for args in [
         &["ls-files"][..],
@@ -641,6 +709,17 @@ fn ls_files_matches_git() {
         &["ls-files", "-m"],
         &["ls-files", "tracked.txt"],
         &["ls-files", "sub"],
+        &["ls-files", "--others"],
+        &["ls-files", "-o"],
+        &["ls-files", "--others", "--exclude-standard"],
+        &["ls-files", "-o", "-t"],
+        &["ls-files", "-o", "-s"],
+        &["ls-files", "-o", "-c"],
+        &["ls-files", "-o", "-d"],
+        &["ls-files", "-o", "-m"],
+        &["ls-files", "-o", "-d", "-m", "-t"],
+        &["ls-files", "--others", "sub"],
+        &["ls-files", "--others", "--exclude-standard", "sub"],
     ] {
         assert_same(
             &format!("rgit {}", args.join(" ")),
@@ -681,6 +760,17 @@ fn cat_file_matches_git() {
         &repo.try_rgit(&["cat-file", "-e", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"]),
     );
     assert_failure("rgit cat-file -p missing", &repo.try_rgit(&["cat-file", "-p", "no-such-ref"]));
+
+    let input = b"HEAD\nHEAD:a.txt\nHEAD^{tree}\nno-such-ref\n";
+    for args in [&["cat-file", "--batch"][..], &["cat-file", "--batch-check"][..]] {
+        let git_out = repo.try_git_input(args, input);
+        let rgit_out = repo.try_rgit_input(args, input);
+        assert_same(
+            &format!("rgit {} stdout", args.join(" ")),
+            &common::stdout(&git_out),
+            &common::stdout(&rgit_out),
+        );
+    }
 }
 
 #[test]
@@ -862,6 +952,478 @@ fn diff_binary_and_new_file_match_git() {
 }
 
 #[test]
+fn diff_similarity_rename_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+
+    let old_text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mode_text: String = (0..10).map(|i| format!("m{i}\n")).collect();
+    let sub_text: String = (0..10).map(|i| format!("x{i}\n")).collect();
+    // Ends with LF so the final span-hash chunk is flushed by every
+    // Git version (older Git ignores a trailing unterminated chunk).
+    let bin_content: Vec<u8> = [0u8, 1, 2, 3, 255, 254, 20, 10].repeat(10);
+
+    repo.write("old.txt", &old_text);
+    repo.write("keep.txt", "keep\n");
+    repo.write("empty.txt", "");
+    repo.write("bin.dat", &bin_content);
+    repo.write("mode.txt", &mode_text);
+    repo.write("sub_old/x.txt", &sub_text);
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    // Renames with edits at several similarity levels, an exact binary
+    // rename, a mode-changing rename, an empty-file rename, and a
+    // subdirectory rename (for --stat compaction).
+    repo.remove("old.txt");
+    repo.write("new.txt", old_text.replace("line 5\n", "line five changed\n"));
+    repo.remove("empty.txt");
+    repo.write("empty2.txt", "");
+    repo.remove("bin.dat");
+    repo.write("bin2.dat", &bin_content);
+    repo.remove("mode.txt");
+    repo.write_exec("mode2.txt", mode_text.replace("m3\n", "m3x\n"));
+    repo.remove("sub_old/x.txt");
+    repo.write(
+        "sub_new/x.txt",
+        sub_text.replace("x3\n", "x3 changed long\n"),
+    );
+    repo.git_ok(&["add", "-A"]);
+
+    for args in [
+        &["diff", "--staged"][..],
+        &["diff", "--cached"],
+        &["diff", "HEAD"],
+        &["diff", "--staged", "--name-status"],
+        &["diff", "--staged", "--name-only"],
+        &["diff", "--staged", "--stat"],
+        &["diff", "HEAD", "--name-status"],
+        &["diff", "HEAD", "--stat"],
+        &["diff", "--staged", "--", "old.txt"],
+        &["diff", "--staged", "--", "new.txt"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    // The same renames through tree-to-tree diff and `show`.
+    repo.git_ok(&["commit", "-m", "rename stuff"]);
+    for args in [
+        &["diff", "HEAD~1", "HEAD"][..],
+        &["diff", "HEAD~1", "HEAD", "--name-status"],
+        &["diff", "HEAD~1", "HEAD", "--stat"],
+        &["show"],
+        &["show", "--stat"],
+        &["show", "--name-status"],
+        &["show", "--name-only"],
+        &["show", "--", "old.txt"],
+        &["show", "--", "new.txt"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    // A dissimilar delete/add pair must not be paired as a rename.
+    repo.remove("keep.txt");
+    repo.write(
+        "unrelated.txt",
+        "zzz yyy xxx completely new content here\n".repeat(5),
+    );
+    repo.git_ok(&["add", "-A"]);
+    for args in [
+        &["diff", "--staged"][..],
+        &["diff", "--staged", "--name-status"],
+        &["diff", "--staged", "--stat"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    repo.git_ok(&["reset", "--hard", "HEAD"]);
+    let _ = std::fs::remove_file(repo.path_of("unrelated.txt"));
+
+    // Inexact binary rename: similarity header, then the Binary line.
+    let mut mutated = bin_content.clone();
+    for byte in &mut mutated[40..44] {
+        *byte = b'X';
+    }
+    repo.remove("bin2.dat");
+    repo.write("bin3.dat", &mutated);
+    repo.git_ok(&["add", "-A"]);
+    for args in [
+        &["diff", "--staged"][..],
+        &["diff", "--staged", "--name-status"],
+        &["diff", "--staged", "--stat"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    repo.git_ok(&["reset", "--hard", "HEAD"]);
+    let _ = std::fs::remove_file(repo.path_of("bin3.dat"));
+
+    // A symlink whose target changed is not a rename (only exact
+    // symlink renames pair up).
+    repo.symlink("link1", "new.txt");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "add link"]);
+    repo.remove("link1");
+    repo.symlink("link2", "keep.txt");
+    repo.git_ok(&["add", "-A"]);
+    for args in [
+        &["diff", "--staged"][..],
+        &["diff", "--staged", "--name-status"],
+        &["diff", "--staged", "--stat"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+}
+
+#[test]
+fn diff_rename_thresholds_and_config_match_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+
+    let old_text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    repo.write("old.txt", &old_text);
+    repo.write("keep.txt", "keep\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    // R088 rename: one of twenty lines changed.
+    repo.remove("old.txt");
+    repo.write("new.txt", old_text.replace("line 5\n", "line five changed\n"));
+    repo.git_ok(&["add", "-A"]);
+
+    for args in [
+        &["diff", "--staged", "--name-status"][..],
+        &["diff", "--staged", "-M", "--name-status"],
+        &["diff", "--staged", "-M90", "--name-status"],
+        &["diff", "--staged", "-M88", "--name-status"],
+        &["diff", "--staged", "--find-renames=90", "--name-status"],
+        &["diff", "--staged", "--find-renames", "--name-status"],
+        &["diff", "--staged", "--no-renames", "--name-status"],
+        &["diff", "--staged", "-M90", "--no-renames", "--name-status"],
+        &["diff", "--staged", "--no-renames", "-M90", "--name-status"],
+        &["diff", "--staged", "-M90", "--stat"],
+        &["diff", "--staged", "--stat"],
+        &["diff", "--staged"],
+        &["diff", "--staged", "-M90"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    assert_failure(
+        "git -Mabc",
+        &repo.try_git(&["diff", "--staged", "-Mabc"]),
+    );
+    assert_failure(
+        "rgit -Mabc",
+        &repo.try_rgit(&["diff", "--staged", "-Mabc"]),
+    );
+
+    // diff.renames=false disables detection unless overridden.
+    repo.git_ok(&["config", "diff.renames", "false"]);
+    for args in [
+        &["diff", "--staged", "--name-status"][..],
+        &["diff", "--staged", "-M", "--name-status"],
+        &["diff", "--staged", "--no-renames", "--name-status"],
+        &["diff", "--staged", "-M90", "--stat"],
+    ] {
+        assert_same(
+            &format!("rgit {} (renames=false)", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    repo.git_ok(&["config", "diff.renames", "true"]);
+    assert_same(
+        "diff.renames=true",
+        &repo.git_out(&["diff", "--staged", "--name-status"]),
+        &repo.rgit_out(&["diff", "--staged", "--name-status"]),
+    );
+
+    // An explicitly empty `diff.renames` value means false in Git.
+    repo.git_ok(&["config", "diff.renames", ""]);
+    assert_same(
+        "empty diff.renames value",
+        &repo.git_out(&["diff", "--staged", "--name-status"]),
+        &repo.rgit_out(&["diff", "--staged", "--name-status"]),
+    );
+
+    // A valueless `diff.renames` key means true in Git (and overrides
+    // an earlier false along with it).
+    repo.git_ok(&["config", "diff.renames", "false"]);
+    let config_path = repo.path_of(".git/config");
+    let config_text = std::fs::read_to_string(&config_path).expect("read config");
+    repo.write(
+        ".git/config",
+        format!("{config_text}\n[diff]\n\trenames\n"),
+    );
+    assert_same(
+        "bare diff.renames key",
+        &repo.git_out(&["diff", "--staged", "--name-status"]),
+        &repo.rgit_out(&["diff", "--staged", "--name-status"]),
+    );
+    repo.git_ok(&["config", "--replace-all", "diff.renames", "true"]);
+
+    // The same controls apply through `show`.
+    repo.git_ok(&["commit", "-m", "rename old to new"]);
+    for args in [
+        &["show", "--name-status"][..],
+        &["show", "-M90", "--name-status"],
+        &["show", "--no-renames", "--name-status"],
+        &["show", "-M90", "--stat"],
+        &["show", "-M90"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+}
+
+#[test]
+fn diff_copy_detection_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+
+    let orig_text: String = (0..20).map(|i| format!("orig {i}\n")).collect();
+    let src_text: String = (0..20).map(|i| format!("src {i}\n")).collect();
+    repo.write("orig.txt", &orig_text);
+    repo.write("src.txt", &src_text);
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    // src.txt is modified; src-copy.txt is its old content exactly and
+    // src-copy2.txt is an edited copy of it. orig.txt is untouched, so
+    // its copies are only found with --find-copies-harder.
+    repo.write(
+        "src.txt",
+        src_text.replace("src 1\n", "src one changed\n"),
+    );
+    repo.write("src-copy.txt", &src_text);
+    repo.write(
+        "src-copy2.txt",
+        src_text.replace("src 2\n", "src two changed\n"),
+    );
+    repo.write("orig-copy.txt", &orig_text);
+    repo.write(
+        "orig-copy2.txt",
+        orig_text.replace("orig 3\n", "orig three changed\n"),
+    );
+    repo.git_ok(&["add", "-A"]);
+
+    for args in [
+        &["diff", "--staged", "--name-status"][..],
+        &["diff", "--staged", "-C", "--name-status"],
+        &["diff", "--staged", "-C", "--stat"],
+        &["diff", "--staged", "-C"],
+        &["diff", "--staged", "-C95", "--name-status"],
+        &["diff", "--staged", "--find-copies", "--name-status"],
+        &["diff", "--staged", "--find-copies-harder", "--name-status"],
+        &["diff", "--staged", "--find-copies-harder", "--stat"],
+        &["diff", "--staged", "--find-copies-harder"],
+        &["diff", "--staged", "-C", "-C", "--name-status"],
+        &["diff", "--staged", "-C", "-M", "--name-status"],
+        &["diff", "--staged", "-M", "-C", "--name-status"],
+        &["diff", "--staged", "-C", "--name-only"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    // diff.renames=copies enables copy detection by default; a bare -C
+    // on top of it behaves like -C -C (harder) in Git.
+    repo.git_ok(&["config", "diff.renames", "copies"]);
+    for args in [
+        &["diff", "--staged", "--name-status"][..],
+        &["diff", "--staged", "-C", "--name-status"],
+        &["diff", "--staged", "--no-renames", "--name-status"],
+        &["diff", "--staged", "-M", "--name-status"],
+    ] {
+        assert_same(
+            &format!("rgit {} (renames=copies)", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+}
+
+#[test]
+fn diff_break_rewrites_match_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+
+    let base: String = (0..100)
+        .map(|i| format!("line {i:03} with some content\n"))
+        .collect();
+    let rewritten: String = (0..100)
+        .map(|i| format!("brand {i:03} totally different\n"))
+        .collect();
+    repo.write("f.txt", &base);
+    repo.write("keep.txt", "keep\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    // f.txt is completely rewritten while its old content moves to
+    // g.txt: breaking the rewrite lets the old content be detected.
+    repo.write("f.txt", &rewritten);
+    repo.write("g.txt", &base);
+    repo.git_ok(&["add", "-A"]);
+
+    for args in [
+        &["diff", "--staged", "--name-status"][..],
+        &["diff", "--staged", "-B", "--name-status"],
+        &["diff", "--staged", "-B", "-M", "--name-status"],
+        &["diff", "--staged", "--break-rewrites", "--name-status"],
+        &["diff", "--staged", "-B", "--stat"],
+        &["diff", "--staged", "-B"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    assert_failure(
+        "git -B50x",
+        &repo.try_git(&["diff", "--staged", "-B50x"]),
+    );
+    assert_failure(
+        "rgit -B50x",
+        &repo.try_rgit(&["diff", "--staged", "-B50x"]),
+    );
+
+    // A lone complete rewrite merges back into one modification, now
+    // carrying a dissimilarity index.
+    repo.git_ok(&["reset", "--hard", "HEAD"]);
+    let _ = std::fs::remove_file(repo.path_of("g.txt"));
+    repo.write("f.txt", &rewritten);
+    repo.git_ok(&["add", "f.txt"]);
+    for args in [
+        &["diff", "--staged", "--name-status"][..],
+        &["diff", "--staged", "-B", "--name-status"],
+        &["diff", "--staged", "-B"],
+    ] {
+        assert_same(
+            &format!("rgit {} (lone rewrite)", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+}
+
+#[test]
+fn diff_rename_limit_warning_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+
+    for name in ["a.txt", "b.txt"] {
+        let text: String = (0..20).map(|i| format!("{name} line {i}\n")).collect();
+        repo.write(name, text);
+    }
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    for name in ["a.txt", "b.txt"] {
+        repo.remove(name);
+        let text: String = (0..20).map(|i| format!("{name} line {i}\n")).collect();
+        repo.write(
+            &format!("{name}2"),
+            text.replace("line 5\n", "changed five here\n"),
+        );
+    }
+    repo.git_ok(&["add", "-A"]);
+
+    // -l1 is below the 2x2 candidate matrix: inexact detection is
+    // skipped and both tools warn on stderr the same way.
+    let git = repo.try_git(&["diff", "--staged", "-l1", "--name-status"]);
+    let rgit = repo.try_rgit(&["diff", "--staged", "-l1", "--name-status"]);
+    assert_success("git -l1", &git);
+    assert_success("rgit -l1", &rgit);
+    assert_same("rgit -l1 stdout", &stdout(&git), &stdout(&rgit));
+    assert_same("rgit -l1 stderr", &stderr(&git), &stderr(&rgit));
+
+    assert_same(
+        "default rename limit",
+        &repo.git_out(&["diff", "--staged", "--name-status"]),
+        &repo.rgit_out(&["diff", "--staged", "--name-status"]),
+    );
+    assert_same(
+        "-l0 is unlimited",
+        &repo.git_out(&["diff", "--staged", "-l0", "--name-status"]),
+        &repo.rgit_out(&["diff", "--staged", "-l0", "--name-status"]),
+    );
+
+    repo.git_ok(&["config", "diff.renameLimit", "1"]);
+    let git = repo.try_git(&["diff", "--staged", "--name-status"]);
+    let rgit = repo.try_rgit(&["diff", "--staged", "--name-status"]);
+    assert_success("git renameLimit=1", &git);
+    assert_success("rgit renameLimit=1", &rgit);
+    assert_same("renameLimit=1 stdout", &stdout(&git), &stdout(&rgit));
+    assert_same("renameLimit=1 stderr", &stderr(&git), &stderr(&rgit));
+
+    // Degraded copies-harder: over the limit with unmodified sources
+    // included but under it without them, so detection retries with
+    // modified sources only (and warns differently).
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    let body = |tag: &str| -> String {
+        (0..20).map(|i| format!("{tag} line {i}\n")).collect()
+    };
+    repo.write("u1.txt", body("u1"));
+    repo.write("u2.txt", body("u2"));
+    repo.write("m.txt", body("m"));
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    repo.write("m.txt", body("m").replace("line 1\n", "line one changed\n"));
+    // Inexact copy of u1: exact detection must not consume it first.
+    repo.write("copy.txt", body("u1").replace("line 2\n", "line two changed\n"));
+    repo.git_ok(&["add", "-A"]);
+
+    let args = [
+        "diff",
+        "--staged",
+        "--find-copies-harder",
+        "-l1",
+        "--name-status",
+    ];
+    let git = repo.try_git(&args);
+    let rgit = repo.try_rgit(&args);
+    assert_success("git degraded harder", &git);
+    assert_success("rgit degraded harder", &rgit);
+    assert_same("degraded harder stdout", &stdout(&git), &stdout(&rgit));
+    assert_same("degraded harder stderr", &stderr(&git), &stderr(&rgit));
+    assert!(
+        stderr(&git).contains("only found copies from modified paths"),
+        "expected degraded warning from git: {}",
+        stderr(&git)
+    );
+}
+
+#[test]
 fn show_matches_git() {
     let repo = TestRepo::new();
     repo.git_ok(&["init"]);
@@ -1016,6 +1578,330 @@ fn reset_paths_match_git() {
 }
 
 #[test]
+fn ls_tree_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "one\n");
+    repo.write("sub/b.txt", "two\n");
+    repo.write("sub/deep/c.txt", "three\n");
+    repo.write_exec("run.sh", "#!/bin/sh\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    let sub = repo.path_of("sub");
+    for args in [
+        &["ls-tree", "HEAD"][..],
+        &["ls-tree", "-r", "HEAD"],
+        &["ls-tree", "-r", "-t", "HEAD"],
+        &["ls-tree", "-r", "-d", "HEAD"],
+        &["ls-tree", "-l", "HEAD"],
+        &["ls-tree", "-l", "-r", "HEAD"],
+        &["ls-tree", "--name-only", "HEAD"],
+        &["ls-tree", "--object-only", "HEAD"],
+        &["ls-tree", "HEAD", "sub"],
+        &["ls-tree", "-r", "HEAD", "sub"],
+        &["ls-tree", "HEAD^{tree}"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    // From a subdirectory the listing is limited to it and names are
+    // relative; --full-tree restores full paths.
+    for args in [
+        &["ls-tree", "HEAD"][..],
+        &["ls-tree", "-r", "HEAD"],
+        &["ls-tree", "--full-tree", "-r", "HEAD"],
+        &["ls-tree", "HEAD", "b.txt"],
+    ] {
+        assert_same(
+            &format!("(sub) rgit {}", args.join(" ")),
+            &common::stdout(&repo.try_git_in(&sub, args)),
+            &common::stdout(&repo.try_rgit_in(&sub, args)),
+        );
+    }
+
+    // Unknown revisions fail.
+    assert_failure("rgit ls-tree bogus", &repo.try_rgit(&["ls-tree", "bogus"]));
+    assert_failure("rgit ls-tree (no rev)", &repo.try_rgit(&["ls-tree"]));
+}
+
+#[test]
+fn hash_object_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("f.txt", "hello\n");
+    repo.write("sub/g.txt", "nested\n");
+
+    for args in [
+        &["hash-object", "f.txt"][..],
+        &["hash-object", "f.txt", "sub/g.txt"],
+        &["hash-object", "-t", "blob", "f.txt"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+
+    // stdin forms
+    let input = b"streamed contents\n";
+    assert_same(
+        "rgit hash-object --stdin",
+        &common::stdout(&repo.try_git_input(&["hash-object", "--stdin"], input)),
+        &common::stdout(&repo.try_rgit_input(&["hash-object", "--stdin"], input)),
+    );
+    let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nmsg\n";
+    assert_same(
+        "rgit hash-object -t commit --stdin",
+        &common::stdout(&repo.try_git_input(&["hash-object", "-t", "commit", "--stdin"], commit)),
+        &common::stdout(&repo.try_rgit_input(&["hash-object", "-t", "commit", "--stdin"], commit)),
+    );
+    // An empty tree is valid; malformed structured objects are refused.
+    assert_same(
+        "rgit hash-object -t tree --stdin (empty)",
+        &common::stdout(&repo.try_git_input(&["hash-object", "-t", "tree", "--stdin"], b"")),
+        &common::stdout(&repo.try_rgit_input(&["hash-object", "-t", "tree", "--stdin"], b"")),
+    );
+    assert_failure(
+        "git hash-object malformed tree",
+        &repo.try_git_input(&["hash-object", "-t", "tree", "--stdin"], b"not a tree"),
+    );
+    assert_failure(
+        "rgit hash-object malformed tree",
+        &repo.try_rgit_input(&["hash-object", "-t", "tree", "--stdin"], b"not a tree"),
+    );
+
+    // -w writes a readable loose object.
+    let written = repo.rgit_ok(&["hash-object", "-w", "f.txt"]);
+    let expected = repo.git_ok(&["hash-object", "f.txt"]);
+    assert_same("hash-object -w id", &expected, &written);
+    assert_same(
+        "written object readable by git",
+        "hello\n",
+        &repo.git_out(&["cat-file", "-p", &written]),
+    );
+    assert_same(
+        "written object type",
+        "blob\n",
+        &repo.git_out(&["cat-file", "-t", &written]),
+    );
+}
+
+#[test]
+fn symbolic_ref_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "a\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+
+    for args in [
+        &["symbolic-ref", "HEAD"][..],
+        &["symbolic-ref", "--short", "HEAD"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    // Missing ref: both exit 1 silently with -q.
+    assert_failure("git symbolic-ref -q nope", &repo.try_git(&["symbolic-ref", "-q", "nope"]));
+    assert_failure("rgit symbolic-ref -q nope", &repo.try_rgit(&["symbolic-ref", "-q", "nope"]));
+    assert!(
+        common::stdout(&repo.try_rgit(&["symbolic-ref", "-q", "nope"])).is_empty()
+    );
+
+    let default_branch = repo.git_ok(&["symbolic-ref", "--short", "HEAD"]);
+    // Set HEAD to a new branch name; verify via git.
+    repo.rgit_ok(&["symbolic-ref", "HEAD", "refs/heads/other"]);
+    assert_same(
+        "HEAD after rgit symbolic-ref set",
+        "refs/heads/other\n",
+        &repo.git_out(&["symbolic-ref", "HEAD"]),
+    );
+    assert_same(
+        "HEAD file contents",
+        "ref: refs/heads/other\n",
+        &repo.read(".git/HEAD"),
+    );
+    // Restore.
+    repo.git_ok(&[
+        "symbolic-ref",
+        "HEAD",
+        &format!("refs/heads/{default_branch}"),
+    ]);
+
+    // Refusing to point outside refs/ matches git's message.
+    let git_out = repo.try_git(&["symbolic-ref", "HEAD", "not-a-ref"]);
+    let rgit_out = repo.try_rgit(&["symbolic-ref", "HEAD", "not-a-ref"]);
+    assert_failure("git symbolic-ref outside", &git_out);
+    assert_failure("rgit symbolic-ref outside", &rgit_out);
+    assert_same(
+        "symbolic-ref outside stderr",
+        &common::stderr(&git_out),
+        &common::stderr(&rgit_out),
+    );
+}
+
+#[test]
+fn update_ref_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "a\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    let head = repo.git_ok(&["rev-parse", "HEAD"]);
+
+    // Same operation through both tools on adjacent refs.
+    repo.git_ok(&["update-ref", "refs/heads/via-git", &head]);
+    repo.rgit_ok(&["update-ref", "refs/heads/via-rgit", &head]);
+    assert_same(
+        "update-ref created identical ref file",
+        &repo.read(".git/refs/heads/via-git"),
+        &repo.read(".git/refs/heads/via-rgit"),
+    );
+
+    // Nested ref directories are created.
+    repo.rgit_ok(&["update-ref", "refs/remotes/origin/nested", &head]);
+    assert_same(
+        "nested ref",
+        &head,
+        &repo.git_ok(&["rev-parse", "refs/remotes/origin/nested"]),
+    );
+
+    // Old-value mismatch fails without touching the ref.
+    assert_failure(
+        "rgit update-ref old mismatch",
+        &repo.try_rgit(&[
+            "update-ref",
+            "refs/heads/via-rgit",
+            &head,
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        ]),
+    );
+    // Matching old value succeeds.
+    assert_success(
+        "rgit update-ref old match",
+        &repo.try_rgit(&["update-ref", "refs/heads/via-rgit", &head, &head]),
+    );
+    // Zero old value: create-only.
+    assert_success(
+        "rgit update-ref create-only",
+        &repo.try_rgit(&[
+            "update-ref",
+            "refs/heads/created",
+            &head,
+            "0000000000000000000000000000000000000000",
+        ]),
+    );
+    assert_failure(
+        "rgit update-ref create-only on existing",
+        &repo.try_rgit(&[
+            "update-ref",
+            "refs/heads/created",
+            &head,
+            "0000000000000000000000000000000000000000",
+        ]),
+    );
+
+    // Deletion, including the silent missing-ref case.
+    repo.rgit_ok(&["update-ref", "-d", "refs/heads/created"]);
+    assert_failure(
+        "deleted ref is gone",
+        &repo.try_git(&["show-ref", "--verify", "refs/heads/created"]),
+    );
+    repo.rgit_ok(&["update-ref", "-d", "refs/heads/never-existed"]);
+
+    // -m message lands in the reflog (git reads it back).
+    repo.rgit_ok(&[
+        "update-ref",
+        "-m",
+        "my reason",
+        "refs/heads/via-rgit",
+        &head,
+        &head,
+    ]);
+    // Same-value update writes no new entry, so force a change first.
+    repo.write("a.txt", "b\n");
+    repo.git_ok(&["commit", "-am", "second"]);
+    let second = repo.git_ok(&["rev-parse", "HEAD"]);
+    repo.rgit_ok(&[
+        "update-ref",
+        "-m",
+        "my reason",
+        "refs/heads/via-rgit",
+        &second,
+    ]);
+    let log = repo.git_out(&["reflog", "show", "refs/heads/via-rgit"]);
+    assert!(log.contains("my reason"), "reflog missing message: {log}");
+}
+
+#[test]
+fn reflog_matches_git() {
+    let repo = TestRepo::new();
+    repo.git_ok(&["init"]);
+    repo.write("a.txt", "one\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "first"]);
+    repo.write("a.txt", "two\n");
+    repo.git_ok(&["commit", "-am", "second"]);
+    repo.git_ok(&["checkout", "-b", "feature"]);
+    repo.write("b.txt", "b\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "third"]);
+    repo.git_ok(&["checkout", "-"]);
+    let default_branch = repo.git_ok(&["branch", "--show-current"]);
+
+    for args in [
+        &["reflog"][..],
+        &["reflog", "show"],
+        &["reflog", "-n", "2"],
+        &["reflog", "--max-count=3"],
+        &["reflog", "HEAD"],
+        &["reflog", "feature"],
+        &["reflog", &default_branch],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &repo.git_out(args),
+            &repo.rgit_out(args),
+        );
+    }
+    // `exists` is silent and communicates through the exit status.
+    assert_success("rgit reflog exists HEAD", &repo.try_rgit(&["reflog", "exists", "HEAD"]));
+    assert_failure("rgit reflog exists nope", &repo.try_rgit(&["reflog", "exists", "nope"]));
+    // Unknown refs fail the same way as git.
+    let git_err = repo.try_git(&["reflog", "nope"]);
+    let rgit_err = repo.try_rgit(&["reflog", "nope"]);
+    assert_failure("git reflog nope", &git_err);
+    assert_failure("rgit reflog nope", &rgit_err);
+    assert_same(
+        "reflog unknown-ref stderr",
+        &common::stderr(&git_err),
+        &common::stderr(&rgit_err),
+    );
+
+    // Unborn HEAD reports the same fatal message.
+    let fresh = TestRepo::new();
+    fresh.git_ok(&["init"]);
+    let git_err = fresh.try_git(&["reflog"]);
+    let rgit_err = fresh.try_rgit(&["reflog"]);
+    assert_failure("git reflog unborn", &git_err);
+    assert_failure("rgit reflog unborn", &rgit_err);
+    assert_same(
+        "reflog unborn stderr",
+        &common::stderr(&git_err),
+        &common::stderr(&rgit_err),
+    );
+}
+
+#[test]
 fn tag_lifecycle_matches_git() {
     let repo = TestRepo::new();
     repo.git_ok(&["init"]);
@@ -1079,4 +1965,855 @@ fn tag_lifecycle_matches_git() {
     );
     assert_failure("rgit tag -d missing", &repo.try_rgit(&["tag", "-d", "no-such-tag"]));
     assert_failure("rgit tag bad..name", &repo.try_rgit(&["tag", "bad..name"]));
+}
+
+#[test]
+fn config_matches_git() {
+    let pair = Pair::new();
+    let read_local = |repo: &TestRepo| -> String {
+        std::fs::read_to_string(repo.path_of(".git/config")).expect("read config")
+    };
+    let config_bytes = |repo: &TestRepo| -> String { read_local(repo) };
+
+    // Set/get in local scope; file bytes must agree with git's formatting.
+    pair.both(|repo| {
+        assert_success(
+            "set user.name",
+            &repo.try_git(&["config", "user.name", "Placeholder"]),
+        );
+    });
+    // redo the same operations with each tool on its own repo
+    for (repo, use_rgit) in [(&pair.git, false), (&pair.rgit, true)] {
+        let run = |args: &[&str]| {
+            if use_rgit {
+                repo.try_rgit(args)
+            } else {
+                repo.try_git(args)
+            }
+        };
+        assert_success("set name", &run(&["config", "user.name", "Rgit Test"]));
+        assert_success(
+            "set email",
+            &run(&["config", "user.email", "rgit-test@example.com"]),
+        );
+        assert_success("set bare", &run(&["config", "core.bare", "false"]));
+        assert_success(
+            "set remote url",
+            &run(&[
+                "config",
+                "remote.origin.url",
+                "https://example.com/repo.git",
+            ]),
+        );
+        assert_success(
+            "set remote fetch",
+            &run(&[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ]),
+        );
+        assert_success(
+            "set quoted",
+            &run(&["config", "alias.st", "status -sb # not comment"]),
+        );
+    }
+    assert_same(
+        "local config file bytes",
+        &config_bytes(&pair.git),
+        &config_bytes(&pair.rgit),
+    );
+
+    for args in [
+        &["config", "--get", "user.name"][..],
+        &["config", "user.name"],
+        &["config", "--get", "remote.origin.url"],
+        &["config", "--list"],
+        &["config", "--get-regexp", "^user\\."],
+        &["config", "--get-regexp", "remote\\..*"],
+        &["config", "--bool", "--get", "core.bare"],
+        &["config", "--get", "alias.st"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &pair.git.git_out(args),
+            &pair.rgit.rgit_out(args),
+        );
+    }
+
+    // Missing key: exit 1, no stdout.
+    let missing = pair.rgit.try_rgit(&["config", "--get", "no.such.key"]);
+    assert_failure("rgit config missing key", &missing);
+    assert!(common::stdout(&missing).is_empty());
+
+    // Multi-values via --add.
+    for (repo, use_rgit) in [(&pair.git, false), (&pair.rgit, true)] {
+        let run = |args: &[&str]| {
+            if use_rgit {
+                repo.try_rgit(args)
+            } else {
+                repo.try_git(args)
+            }
+        };
+        assert_success(
+            "add fetch 2",
+            &run(&[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/tags/*:refs/tags/*",
+            ]),
+        );
+    }
+    assert_same(
+        "config bytes after --add",
+        &config_bytes(&pair.git),
+        &config_bytes(&pair.rgit),
+    );
+    assert_same(
+        "rgit config --get-all",
+        &pair
+            .git
+            .git_out(&["config", "--get-all", "remote.origin.fetch"]),
+        &pair
+            .rgit
+            .rgit_out(&["config", "--get-all", "remote.origin.fetch"]),
+    );
+    // Plain set with multiple values present must fail in both.
+    assert_failure(
+        "git config set over multiple values",
+        &pair.git.try_git(&["config", "remote.origin.fetch", "x"]),
+    );
+    assert_failure(
+        "rgit config set over multiple values",
+        &pair.rgit.try_rgit(&["config", "remote.origin.fetch", "x"]),
+    );
+
+    // --replace-all collapses to one value.
+    for (repo, use_rgit) in [(&pair.git, false), (&pair.rgit, true)] {
+        let run = |args: &[&str]| {
+            if use_rgit {
+                repo.try_rgit(args)
+            } else {
+                repo.try_git(args)
+            }
+        };
+        assert_success(
+            "replace-all",
+            &run(&[
+                "config",
+                "--replace-all",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ]),
+        );
+    }
+    assert_same(
+        "config bytes after replace-all",
+        &config_bytes(&pair.git),
+        &config_bytes(&pair.rgit),
+    );
+
+    // Unset removes key; empty sections disappear (file bytes compared).
+    for (repo, use_rgit) in [(&pair.git, false), (&pair.rgit, true)] {
+        let run = |args: &[&str]| {
+            if use_rgit {
+                repo.try_rgit(args)
+            } else {
+                repo.try_git(args)
+            }
+        };
+        assert_success("unset alias", &run(&["config", "--unset", "alias.st"]));
+    }
+    assert_same(
+        "config bytes after unset",
+        &config_bytes(&pair.git),
+        &config_bytes(&pair.rgit),
+    );
+    assert_failure(
+        "rgit config --unset missing",
+        &pair.rgit.try_rgit(&["config", "--unset", "alias.st"]),
+    );
+    assert_same(
+        "rgit config --list after unset",
+        &pair.git.git_out(&["config", "--list"]),
+        &pair.rgit.rgit_out(&["config", "--list"]),
+    );
+
+    // Global scope: separate HOME per repo; precedence local > global.
+    for (repo, use_rgit) in [(&pair.git, false), (&pair.rgit, true)] {
+        let run = |args: &[&str]| {
+            if use_rgit {
+                repo.try_rgit(args)
+            } else {
+                repo.try_git(args)
+            }
+        };
+        assert_success(
+            "set global name",
+            &run(&["config", "--global", "user.name", "Global Name"]),
+        );
+        assert_success(
+            "set global editor",
+            &run(&["config", "--global", "core.editor", "vim"]),
+        );
+    }
+    assert_same(
+        "rgit config --global --get",
+        &pair
+            .git
+            .git_out(&["config", "--global", "--get", "user.name"]),
+        &pair
+            .rgit
+            .rgit_out(&["config", "--global", "--get", "user.name"]),
+    );
+    assert_same(
+        "local wins over global",
+        &pair.git.git_out(&["config", "--get", "user.name"]),
+        &pair.rgit.rgit_out(&["config", "--get", "user.name"]),
+    );
+    assert_same(
+        "rgit config --list with scopes",
+        &pair.git.git_out(&["config", "--list"]),
+        &pair.rgit.rgit_out(&["config", "--list"]),
+    );
+
+    // Typed values: --int with suffixes, --bool normalization on write.
+    for (repo, use_rgit) in [(&pair.git, false), (&pair.rgit, true)] {
+        let run = |args: &[&str]| {
+            if use_rgit {
+                repo.try_rgit(args)
+            } else {
+                repo.try_git(args)
+            }
+        };
+        assert_success("set int", &run(&["config", "--int", "gc.auto", "1k"]));
+        assert_success(
+            "set bool",
+            &run(&["config", "--bool", "fetch.prune", "yes"]),
+        );
+    }
+    assert_same(
+        "rgit config --int --get",
+        &pair.git.git_out(&["config", "--int", "--get", "gc.auto"]),
+        &pair.rgit.rgit_out(&["config", "--int", "--get", "gc.auto"]),
+    );
+    assert_same(
+        "rgit config --bool --get",
+        &pair
+            .git
+            .git_out(&["config", "--bool", "--get", "fetch.prune"]),
+        &pair
+            .rgit
+            .rgit_out(&["config", "--bool", "--get", "fetch.prune"]),
+    );
+    assert_same(
+        "config bytes after typed sets",
+        &config_bytes(&pair.git),
+        &config_bytes(&pair.rgit),
+    );
+}
+
+fn config_bytes(repo: &TestRepo) -> Vec<u8> {
+    std::fs::read(repo.path().join(".git/config")).expect("read .git/config")
+}
+
+#[test]
+fn remote_lifecycle_matches_git() {
+    let pair = Pair::new();
+    pair.both(|repo| {
+        repo.write("a.txt", "one\n");
+        repo.git_ok(&["add", "."]);
+        repo.git_ok(&["commit", "-m", "base"]);
+    });
+
+    let git_out = pair.git.git_out(&["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    let rgit_out = pair.rgit.rgit_out(&["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    assert_same("remote add stdout", &git_out, &rgit_out);
+    assert_same(
+        "config after remote add",
+        &String::from_utf8_lossy(&config_bytes(&pair.git)),
+        &String::from_utf8_lossy(&config_bytes(&pair.rgit)),
+    );
+
+    for args in [
+        &["remote"][..],
+        &["remote", "-v"],
+        &["remote", "get-url", "origin"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &pair.git.git_out(args),
+            &pair.rgit.rgit_out(args),
+        );
+    }
+
+    let git_out = pair.git.git_out(&["remote", "set-url", "origin", "https://example.invalid/other.git"]);
+    let rgit_out = pair.rgit.rgit_out(&["remote", "set-url", "origin", "https://example.invalid/other.git"]);
+    assert_same("remote set-url stdout", &git_out, &rgit_out);
+    assert_same(
+        "config after set-url",
+        &String::from_utf8_lossy(&config_bytes(&pair.git)),
+        &String::from_utf8_lossy(&config_bytes(&pair.rgit)),
+    );
+    assert_same(
+        "url after set-url",
+        &pair.git.git_out(&["remote", "get-url", "origin"]),
+        &pair.rgit.rgit_out(&["remote", "get-url", "origin"]),
+    );
+
+    // Renaming updates the remote section, fetch refspec, branch remote
+    // settings, and remote-tracking refs.
+    pair.both(|repo| {
+        let head = repo.git_ok(&["rev-parse", "HEAD"]);
+        repo.git_ok(&["update-ref", "refs/remotes/origin/main", &head]);
+        repo.git_ok(&["config", "branch.main.remote", "origin"]);
+    });
+    let git_out = pair.git.git_out(&["remote", "rename", "origin", "upstream"]);
+    let rgit_out = pair.rgit.rgit_out(&["remote", "rename", "origin", "upstream"]);
+    assert_same("remote rename stdout", &git_out, &rgit_out);
+    pair.assert_parity("refs after remote rename", &["for-each-ref"]);
+    assert_same(
+        "config after remote rename",
+        &String::from_utf8_lossy(&config_bytes(&pair.git)),
+        &String::from_utf8_lossy(&config_bytes(&pair.rgit)),
+    );
+
+    // Remote-tracking refs owned by the remote are removed with it.
+    let git_out = pair.git.git_out(&["remote", "rm", "upstream"]);
+    let rgit_out = pair.rgit.rgit_out(&["remote", "rm", "upstream"]);
+    assert_same("remote rm stdout", &git_out, &rgit_out);
+    pair.assert_parity("refs after remote rm", &["for-each-ref"]);
+    assert_same(
+        "config after remote rm",
+        &String::from_utf8_lossy(&config_bytes(&pair.git)),
+        &String::from_utf8_lossy(&config_bytes(&pair.rgit)),
+    );
+
+    let missing = pair.rgit.try_rgit(&["remote", "get-url", "origin"]);
+    assert_failure("rgit remote get-url missing", &missing);
+    assert!(
+        common::stderr(&missing).contains("No such remote"),
+        "unexpected missing-remote error: {}",
+        common::stderr(&missing)
+    );
+}
+
+fn merge_ff_fixture(repo: &TestRepo) {
+    repo.write("file.txt", "base\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    repo.git_ok(&["checkout", "-q", "-b", "feature"]);
+    repo.write("file.txt", "feature\n");
+    repo.git_ok(&["commit", "-q", "-am", "feature"]);
+    repo.git_ok(&["checkout", "-q", "-"]);
+}
+
+#[test]
+fn merge_fast_forward_matches_git() {
+    let pair = Pair::new();
+    pair.both(merge_ff_fixture);
+
+    let git_out = pair.git.git_out(&["merge", "feature"]);
+    let rgit_out = pair.rgit.rgit_out(&["merge", "feature"]);
+    assert_same("ff merge stdout", &git_out, &rgit_out);
+    pair.assert_parity("ff merge HEAD", &["rev-parse", "HEAD"]);
+    pair.assert_parity("ff merge status", &["status", "--porcelain"]);
+    pair.assert_parity("ff merge reflog subjects", &["reflog", "--format=%gs"]);
+    assert!(!pair.rgit.path_of(".git/MERGE_HEAD").exists());
+}
+
+fn merge_true_fixture(repo: &TestRepo) {
+    repo.write("shared.txt", "base\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    repo.git_ok(&["checkout", "-q", "-b", "feature"]);
+    repo.write("feature.txt", "feature\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "feature"]);
+    repo.git_ok(&["checkout", "-q", "-"]);
+    repo.write("main.txt", "main\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "main"]);
+}
+
+#[test]
+fn merge_true_merge_matches_git() {
+    let pair = Pair::new();
+    pair.both(merge_true_fixture);
+
+    let git_out = pair.git.git_out(&["merge", "feature"]);
+    let rgit_out = pair.rgit.rgit_out(&["merge", "feature"]);
+    assert_same("true merge stdout", &git_out, &rgit_out);
+    pair.assert_parity("merge commit id", &["rev-parse", "HEAD"]);
+    pair.assert_parity("merge parents", &["rev-list", "--parents", "-n1", "HEAD"]);
+    pair.assert_parity("merge status", &["status", "--porcelain"]);
+    pair.assert_parity("merge tree", &["ls-tree", "-r", "HEAD"]);
+    pair.rgit.git_ok(&["fsck", "--strict", "--no-progress"]);
+}
+
+fn merge_conflict_fixture(repo: &TestRepo) {
+    repo.write("file.txt", "one\ntwo\nthree\n");
+    repo.git_ok(&["add", "."]);
+    repo.git_ok(&["commit", "-m", "base"]);
+    repo.git_ok(&["checkout", "-q", "-b", "feature"]);
+    repo.write("file.txt", "one\nfeature\nthree\n");
+    repo.git_ok(&["commit", "-am", "feature"]);
+    repo.git_ok(&["checkout", "-q", "-"]);
+    repo.write("file.txt", "one\nmain\nthree\n");
+    repo.git_ok(&["commit", "-am", "main"]);
+}
+
+#[test]
+fn merge_conflict_abort_and_resolution_interoperate_with_git() {
+    let pair = Pair::new();
+    pair.both(merge_conflict_fixture);
+
+    assert_failure("git conflict merge", &pair.git.try_git(&["merge", "feature"]));
+    assert_failure("rgit conflict merge", &pair.rgit.try_rgit(&["merge", "feature"]));
+    pair.assert_parity("conflict index stages", &["ls-files", "-s"]);
+    pair.assert_parity("conflict status", &["status", "--porcelain"]);
+    assert_same(
+        "conflict marker contents",
+        &pair.git.read("file.txt"),
+        &pair.rgit.read("file.txt"),
+    );
+    assert_same(
+        "MERGE_HEAD",
+        &pair.git.read(".git/MERGE_HEAD"),
+        &pair.rgit.read(".git/MERGE_HEAD"),
+    );
+
+    let pair = Pair::new();
+    pair.both(merge_conflict_fixture);
+    assert_failure("git conflict merge abort setup", &pair.git.try_git(&["merge", "feature"]));
+    assert_failure("rgit conflict merge abort setup", &pair.rgit.try_rgit(&["merge", "feature"]));
+    let git_out = pair.git.git_out(&["merge", "--abort"]);
+    let rgit_out = pair.rgit.rgit_out(&["merge", "--abort"]);
+    assert_same("merge abort stdout", &git_out, &rgit_out);
+    pair.assert_parity("abort status", &["status", "--porcelain"]);
+    assert_same("abort file", &pair.git.read("file.txt"), &pair.rgit.read("file.txt"));
+    assert!(!pair.rgit.path_of(".git/MERGE_HEAD").exists());
+
+    let pair = Pair::new();
+    pair.both(merge_conflict_fixture);
+    assert_failure("git conflict merge resolve setup", &pair.git.try_git(&["merge", "feature"]));
+    assert_failure("rgit conflict merge resolve setup", &pair.rgit.try_rgit(&["merge", "feature"]));
+    pair.both(|repo| {
+        repo.write("file.txt", "one\nresolved\nthree\n");
+    });
+    pair.git.git_ok(&["add", "file.txt"]);
+    pair.rgit.rgit_ok(&["add", "file.txt"]);
+    pair.git.git_ok(&["commit", "-m", "Merge branch 'feature'"]);
+    pair.rgit.rgit_ok(&["commit"]);
+    pair.assert_parity("resolved merge commit id", &["rev-parse", "HEAD"]);
+    pair.assert_parity("resolved merge parents", &["rev-list", "--parents", "-n1", "HEAD"]);
+    pair.assert_parity("resolved merge status", &["status", "--porcelain"]);
+}
+
+#[test]
+fn diff_detects_similarity_based_renames() {
+    let pair = Pair::new();
+    pair.both(|repo| {
+        repo.write("old.txt", "alpha\nbeta\ngamma\ndelta\n");
+        repo.git_ok(&["add", "."]);
+        repo.git_ok(&["commit", "-m", "base"]);
+        repo.git_ok(&["rm", "-q", "old.txt"]);
+        repo.write("new.txt", "alpha\nbeta changed\ngamma\ndelta\n");
+        repo.git_ok(&["add", "new.txt"]);
+    });
+
+    pair.assert_parity("similar rename staged status", &["diff", "--cached", "--name-status"]);
+    pair.assert_parity("similar rename staged patch", &["diff", "--cached", "-M"]);
+    pair.assert_parity("similar rename staged stat", &["diff", "--cached", "--stat"]);
+}
+
+/// Path of the synthetic upstream repository created next to (not
+/// inside) a test repository, so the relative remote URL
+/// `../upstream` is byte-identical for the git and rgit sides.
+fn upstream_path(repo: &TestRepo) -> std::path::PathBuf {
+    repo.root().join("upstream")
+}
+
+/// Create the upstream fixture: one commit (identical to the work
+/// repository's base commit, same fixed identity/date) on the default
+/// branch plus a `feature` branch at the same commit.
+fn make_upstream(repo: &TestRepo, default_branch: &str) {
+    let upstream = upstream_path(repo);
+    std::fs::create_dir_all(&upstream).expect("create upstream dir");
+    repo.git_in_ok(&upstream, &["init", "-b", default_branch]);
+    std::fs::write(upstream.join("a.txt"), "one\n").expect("write upstream file");
+    repo.git_in_ok(&upstream, &["add", "."]);
+    repo.git_in_ok(&upstream, &["commit", "-m", "base"]);
+    repo.git_in_ok(&upstream, &["branch", "feature"]);
+}
+
+/// A git/rgit pair with a base commit, a fetched local-path `origin`,
+/// and pull configuration for the default branch and `feature`.
+/// Returns the pair and the default branch name.
+fn fetched_local_remote_pair() -> (Pair, String) {
+    let pair = Pair::new();
+    let default_branch = pair.git.git_ok(&["symbolic-ref", "--short", "HEAD"]);
+    pair.both(|repo| {
+        repo.write("a.txt", "one\n");
+        repo.git_ok(&["add", "."]);
+        repo.git_ok(&["commit", "-m", "base"]);
+        make_upstream(repo, &default_branch);
+        repo.git_ok(&["remote", "add", "origin", "../upstream"]);
+        repo.git_ok(&["fetch", "origin"]);
+        repo.git_ok(&[
+            "config",
+            &format!("branch.{default_branch}.remote"),
+            "origin",
+        ]);
+        repo.git_ok(&[
+            "config",
+            &format!("branch.{default_branch}.merge"),
+            &format!("refs/heads/{default_branch}"),
+        ]);
+        repo.git_ok(&["config", "branch.feature.remote", "origin"]);
+        repo.git_ok(&["config", "branch.feature.merge", "refs/heads/feature"]);
+    });
+    (pair, default_branch)
+}
+
+#[test]
+fn remote_show_matches_git() {
+    let (pair, default_branch) = fetched_local_remote_pair();
+
+    // Upstream moves on after the fetch: `feature` disappears and
+    // `brandnew` appears, so queried output has new/stale entries.
+    pair.both(|repo| {
+        let upstream = upstream_path(repo);
+        repo.git_in_ok(&upstream, &["branch", "brandnew"]);
+        repo.git_in_ok(&upstream, &["branch", "-D", "feature"]);
+    });
+
+    for args in [
+        &["remote", "show", "-n", "origin"][..],
+        &["remote", "show", "origin"][..],
+        &["remote", "show"][..],
+        &["remote", "-v", "show"][..],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &pair.git.git_out(args),
+            &pair.rgit.rgit_out(args),
+        );
+    }
+
+    // A separate push URL and a rebase pull config change the printed
+    // URLs and the pull-section spacing.
+    pair.both(|repo| {
+        repo.git_ok(&[
+            "config",
+            "remote.origin.pushurl",
+            "https://example.invalid/push.git",
+        ]);
+        repo.git_ok(&[
+            "config",
+            &format!("branch.{default_branch}.rebase"),
+            "true",
+        ]);
+    });
+    assert_same(
+        "rgit remote show -n origin with pushurl/rebase",
+        &pair.git.git_out(&["remote", "show", "-n", "origin"]),
+        &pair.rgit.rgit_out(&["remote", "show", "-n", "origin"]),
+    );
+    assert_same(
+        "rgit remote show origin with pushurl/rebase",
+        &pair.git.git_out(&["remote", "show", "origin"]),
+        &pair.rgit.rgit_out(&["remote", "show", "origin"]),
+    );
+
+    // A non-local remote is not contacted for `-n`, which matches
+    // Git's no-query output; a queried `show` against an unreachable
+    // loopback remote fails loudly instead of passing cached refs
+    // off as live state.
+    pair.both(|repo| {
+        repo.git_ok(&[
+            "remote",
+            "add",
+            "httpsremote",
+            "https://example.invalid/repo.git",
+        ]);
+        repo.git_ok(&[
+            "remote",
+            "add",
+            "deadremote",
+            "git://127.0.0.1:1/repo.git",
+        ]);
+    });
+    assert_same(
+        "rgit remote show -n httpsremote",
+        &pair.git.git_out(&["remote", "show", "-n", "httpsremote"]),
+        &pair.rgit.rgit_out(&["remote", "show", "-n", "httpsremote"]),
+    );
+    assert_same(
+        "rgit remote show -n deadremote",
+        &pair.git.git_out(&["remote", "show", "-n", "deadremote"]),
+        &pair.rgit.rgit_out(&["remote", "show", "-n", "deadremote"]),
+    );
+    let dead = pair.rgit.try_rgit(&["remote", "show", "deadremote"]);
+    assert_failure("rgit remote show deadremote (unreachable)", &dead);
+    assert!(
+        common::stderr(&dead).contains("failed to query remote 'deadremote'"),
+        "unexpected dead-remote show error: {}",
+        common::stderr(&dead)
+    );
+
+    let missing = pair.rgit.try_rgit(&["remote", "show", "nope"]);
+    assert_failure("rgit remote show missing", &missing);
+    assert!(
+        common::stderr(&missing).contains("No such remote"),
+        "unexpected missing-remote error: {}",
+        common::stderr(&missing)
+    );
+}
+
+#[test]
+fn remote_prune_matches_git() {
+    let (pair, default_branch) = fetched_local_remote_pair();
+
+    // `feature` vanishes upstream; `gone` is a purely local stale ref
+    // and `other/thing` is not covered by origin's refspec at all.
+    pair.both(|repo| {
+        let upstream = upstream_path(repo);
+        repo.git_in_ok(&upstream, &["branch", "-D", "feature"]);
+        let head = repo.git_ok(&["rev-parse", &format!("refs/remotes/origin/{default_branch}")]);
+        repo.git_ok(&["update-ref", "refs/remotes/origin/gone", &head]);
+        repo.git_ok(&["update-ref", "refs/remotes/other/thing", &head]);
+    });
+
+    for args in [
+        &["remote", "prune", "-n", "origin"][..],
+        &["remote", "prune", "--dry-run", "origin"][..],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &pair.git.git_out(args),
+            &pair.rgit.rgit_out(args),
+        );
+    }
+    pair.assert_parity("refs after prune dry-run", &["for-each-ref"]);
+
+    assert_same(
+        "rgit remote prune origin",
+        &pair.git.git_out(&["remote", "prune", "origin"]),
+        &normalize_remote_messages(&pair.rgit.rgit_out(&["remote", "prune", "origin"])),
+    );
+    pair.assert_parity("refs after prune", &["for-each-ref"]);
+
+    assert_same(
+        "rgit remote prune origin (nothing stale)",
+        &pair.git.git_out(&["remote", "prune", "origin"]),
+        &normalize_remote_messages(&pair.rgit.rgit_out(&["remote", "prune", "origin"])),
+    );
+
+    // A HEAD symref pointing at a stale ref produces dangling warnings.
+    pair.both(|repo| {
+        let head = repo.git_ok(&["rev-parse", &format!("refs/remotes/origin/{default_branch}")]);
+        repo.git_ok(&["update-ref", "refs/remotes/origin/gone2", &head]);
+        repo.git_ok(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/gone2",
+        ]);
+    });
+    assert_same(
+        "rgit remote prune -n origin (dangling)",
+        &normalize_remote_messages(&pair.git.git_out(&["remote", "prune", "-n", "origin"])),
+        &normalize_remote_messages(&pair.rgit.rgit_out(&["remote", "prune", "-n", "origin"])),
+    );
+    assert_same(
+        "rgit remote prune origin (dangling)",
+        &normalize_remote_messages(&pair.git.git_out(&["remote", "prune", "origin"])),
+        &normalize_remote_messages(&pair.rgit.rgit_out(&["remote", "prune", "origin"])),
+    );
+    pair.assert_parity(
+        "refs after dangling prune",
+        &["for-each-ref"],
+    );
+
+    // An unreachable network remote fails loudly instead of guessing
+    // which refs are stale (loopback port 1 refuses connections).
+    pair.both(|repo| {
+        repo.git_ok(&[
+            "remote",
+            "add",
+            "deadremote",
+            "git://127.0.0.1:1/repo.git",
+        ]);
+    });
+    for args in [
+        &["remote", "prune", "deadremote"][..],
+        &["remote", "prune", "-n", "deadremote"][..],
+    ] {
+        let nonlocal = pair.rgit.try_rgit(args);
+        assert_failure(&format!("rgit {}", args.join(" ")), &nonlocal);
+        assert!(
+            common::stderr(&nonlocal).contains("failed to query remote 'deadremote'"),
+            "unexpected prune error: {}",
+            common::stderr(&nonlocal)
+        );
+    }
+
+    let missing = pair.rgit.try_rgit(&["remote", "prune", "nope"]);
+    assert_failure("rgit remote prune missing", &missing);
+    assert!(
+        common::stderr(&missing).contains("No such remote"),
+        "unexpected missing-remote error: {}",
+        common::stderr(&missing)
+    );
+}
+
+#[test]
+fn remote_set_head_matches_git() {
+    let (pair, default_branch) = fetched_local_remote_pair();
+
+    // Explicit branch: silent, and the symref is observable via git.
+    assert_same(
+        "rgit remote set-head origin feature stdout",
+        &pair.git.git_out(&["remote", "set-head", "origin", "feature"]),
+        &pair.rgit.rgit_out(&["remote", "set-head", "origin", "feature"]),
+    );
+    pair.assert_parity(
+        "origin/HEAD after explicit set-head",
+        &["symbolic-ref", "refs/remotes/origin/HEAD"],
+    );
+
+    // Invalid branch: same stderr from both binaries.
+    let git_out = pair.git.try_git(&["remote", "set-head", "origin", "bogus"]);
+    let rgit_out = pair.rgit.try_rgit(&["remote", "set-head", "origin", "bogus"]);
+    assert_failure("git remote set-head bogus", &git_out);
+    assert_failure("rgit remote set-head bogus", &rgit_out);
+    assert_same(
+        "remote set-head bogus stderr",
+        &common::stderr(&git_out),
+        &common::stderr(&rgit_out),
+    );
+
+    // --auto reports and moves HEAD back to the upstream default.
+    for args in [
+        &["remote", "set-head", "-a", "origin"][..],
+        &["remote", "set-head", "--auto", "origin"][..],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &normalize_remote_messages(&pair.git.git_out(args)),
+            &normalize_remote_messages(&pair.rgit.rgit_out(args)),
+        );
+    }
+    pair.assert_parity(
+        "origin/HEAD after set-head -a",
+        &["symbolic-ref", "refs/remotes/origin/HEAD"],
+    );
+
+    // --delete removes the symref and is idempotent.
+    for args in [
+        &["remote", "set-head", "-d", "origin"][..],
+        &["remote", "set-head", "--delete", "origin"][..],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &pair.git.git_out(args),
+            &pair.rgit.rgit_out(args),
+        );
+        pair.assert_parity(
+            "refs after set-head delete",
+            &["for-each-ref"],
+        );
+    }
+
+    // --auto recreates a missing HEAD, and also replaces a detached
+    // HEAD or one pointing outside this remote's refs.
+    assert_same(
+        "rgit remote set-head -a origin (recreate)",
+        &normalize_remote_messages(&pair.git.git_out(&["remote", "set-head", "-a", "origin"])),
+        &normalize_remote_messages(&pair.rgit.rgit_out(&["remote", "set-head", "-a", "origin"])),
+    );
+    pair.both(|repo| {
+        let head = repo.git_ok(&["rev-parse", &format!("refs/remotes/origin/{default_branch}")]);
+        repo.git_ok(&["update-ref", "refs/remotes/other/thing", &head]);
+        repo.git_ok(&["update-ref", "--no-deref", "refs/remotes/origin/HEAD", &head]);
+    });
+    assert_same(
+        "rgit remote set-head -a origin (detached prev)",
+        &normalize_remote_messages(&pair.git.git_out(&["remote", "set-head", "-a", "origin"])),
+        &normalize_remote_messages(&pair.rgit.rgit_out(&["remote", "set-head", "-a", "origin"])),
+    );
+    pair.both(|repo| {
+        repo.git_ok(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/other/thing",
+        ]);
+    });
+    assert_same(
+        "rgit remote set-head -a origin (prev outside remote)",
+        &normalize_remote_messages(&pair.git.git_out(&["remote", "set-head", "-a", "origin"])),
+        &normalize_remote_messages(&pair.rgit.rgit_out(&["remote", "set-head", "-a", "origin"])),
+    );
+    pair.assert_parity(
+        "origin/HEAD after set-head -a replacements",
+        &["symbolic-ref", "refs/remotes/origin/HEAD"],
+    );
+
+    // Ambiguous upstream HEAD (several branches at the HEAD commit,
+    // upstream HEAD detached): both refuse and print the same advice.
+    pair.both(|repo| {
+        let upstream = upstream_path(repo);
+        repo.git_in_ok(&upstream, &["branch", "another"]);
+        repo.git_in_ok(&upstream, &["update-ref", "--no-deref", "HEAD", &format!("refs/heads/{default_branch}")]);
+    });
+    let git_out = pair.git.try_git(&["remote", "set-head", "-a", "origin"]);
+    let rgit_out = pair.rgit.try_rgit(&["remote", "set-head", "-a", "origin"]);
+    assert_failure("git remote set-head -a ambiguous", &git_out);
+    assert_failure("rgit remote set-head -a ambiguous", &rgit_out);
+    assert_same(
+        "remote set-head -a ambiguous stderr",
+        &common::stderr(&git_out),
+        &common::stderr(&rgit_out),
+    );
+
+    // Missing remote with an explicit branch is a bad-ref error, and
+    // malformed invocations fail on the rgit side.
+    let git_out = pair.git.try_git(&["remote", "set-head", "nope", "bogus"]);
+    let rgit_out = pair.rgit.try_rgit(&["remote", "set-head", "nope", "bogus"]);
+    assert_failure("git remote set-head missing bogus", &git_out);
+    assert_failure("rgit remote set-head missing bogus", &rgit_out);
+    assert_same(
+        "remote set-head missing bogus stderr",
+        &common::stderr(&git_out),
+        &common::stderr(&rgit_out),
+    );
+    for args in [
+        &["remote", "set-head"][..],
+        &["remote", "set-head", "-a", "-d", "origin"][..],
+        &["remote", "set-head", "origin"][..],
+    ] {
+        assert_failure(
+            &format!("rgit {}", args.join(" ")),
+            &pair.rgit.try_rgit(args),
+        );
+    }
+
+    // --auto for an unreachable network remote fails loudly instead
+    // of guessing where HEAD points.
+    pair.both(|repo| {
+        repo.git_ok(&[
+            "remote",
+            "add",
+            "deadremote",
+            "git://127.0.0.1:1/repo.git",
+        ]);
+    });
+    let nonlocal = pair.rgit.try_rgit(&["remote", "set-head", "-a", "deadremote"]);
+    assert_failure("rgit remote set-head -a unreachable remote", &nonlocal);
+    assert!(
+        common::stderr(&nonlocal).contains("failed to query remote 'deadremote'"),
+        "unexpected set-head error: {}",
+        common::stderr(&nonlocal)
+    );
 }

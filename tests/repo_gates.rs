@@ -54,18 +54,36 @@ fn index_v4_is_refused_for_mutation() {
 }
 
 #[test]
-fn sha256_repositories_are_refused() {
+fn sha256_repositories_interoperate_with_git() {
     let repo = TestRepo::new();
     let init = repo.try_git(&["init", "--object-format=sha256"]);
     if !init.status.success() {
-        // The system Git oracle does not support SHA-256 on this host; there is
-        // no fixture to assert against.
+        // The system Git oracle does not support SHA-256 on this host.
         return;
     }
-    repo.write("a.txt", "one\n");
+    repo.write("a.txt", "one
+");
+    repo.rgit_ok(&["add", "a.txt"]);
+    repo.rgit_ok(&["commit", "-m", "sha256 commit"]);
 
-    let out = repo.try_rgit(&["add", "a.txt"]);
-    assert_failure("rgit add in sha256 repository", &out);
+    let head = repo.git_ok(&["rev-parse", "HEAD"]);
+    assert_eq!(head.len(), 64, "SHA-256 HEAD must be 64 hex chars: {head}");
+    assert_eq!(repo.git_ok(&["status", "--porcelain"]), "");
+    repo.git_ok(&["fsck", "--strict", "--no-progress"]);
+
+    repo.write("a.txt", "two\n");
+    assert_eq!(repo.rgit_ok(&["diff", "--name-status"]), "M\ta.txt");
+    assert_eq!(repo.rgit_ok(&["cat-file", "-t", "HEAD"]), "commit");
+
+    // rgit can create the same format itself, and the result remains a
+    // valid repository to system Git.
+    let created = TestRepo::new();
+    created.rgit_ok(&["init", "--object-format=sha256"]);
+    created.write("created.txt", "created\n");
+    created.rgit_ok(&["add", "created.txt"]);
+    created.rgit_ok(&["commit", "-m", "created sha256"]);
+    assert_eq!(created.git_ok(&["rev-parse", "HEAD"]).len(), 64);
+    created.git_ok(&["fsck", "--strict", "--no-progress"]);
 }
 
 #[test]

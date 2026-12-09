@@ -57,13 +57,15 @@ with care, ratios are the point), medians of 5 runs, release builds:
 
 | workload | git | rgit | ratio |
 |---|---:|---:|---:|
-| add+commit, 2,000 files in 20 dirs | ~900–1,400 ms | ~19–38 ms | ~35–40× |
-| add+commit ×100, one file each (batch mode) | ~2,100–2,500 ms | ~17–21 ms | ~110–140× |
-| binary size | 4,066,232 B (`/usr/bin/git`) | 464,184 B | 8.8× smaller |
+| add+commit, 2,000 files in 20 dirs | 880.7 ms | 38.8 ms | 23× |
+| add+commit ×100, one file each (batch mode) | 2,310.1 ms | 19.6 ms | 118× |
+| binary size | 4,066,232 B (`/usr/bin/git`) | 404,408 B | 10.1× smaller |
 
-With `opt-level = "z"` instead of the default `3`, the hot binary drops
-to 403,616 B (10.1× smaller than git) at roughly 10% speed cost — one
-line in `Cargo.toml` flips the trade-off.
+The hot binary is linked with `opt-level = "z"` by `scripts/build-hot.sh`
+to stay near a tenth of Git's size; the default release profile keeps
+`opt-level = 3` for speed. `rgit batch` also reuses unchanged subtrees
+between commits, so long commit streams over large indexes cost far less
+than one full tree rebuild per commit.
 
 `scripts/bench.sh` reproduces these numbers (git runs one process per
 command; rgit runs the same command stream through `batch` — that

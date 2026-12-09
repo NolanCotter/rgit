@@ -10,7 +10,7 @@ use bstr::ByteSlice;
 use std::ffi::OsString;
 use std::io::Write;
 
-const USAGE: &str = "usage: rgit tag [-l] [-n[<num>]] [--points-at <rev>] [<pattern>]\n       rgit tag [-a] [-m <message>] [-f] <name> [<rev>]\n       rgit tag -d <name>...";
+const USAGE: &str = "usage: rgit tag [-l] [-n[<num>]] [--points-at <rev>] [--contains [<rev>]] [--no-contains [<rev>]] [<pattern>]\n       rgit tag [-a] [-m <message>] [-f] <name> [<rev>]\n       rgit tag -d <name>...";
 
 struct Options {
     list: bool,
@@ -20,6 +20,7 @@ struct Options {
     message: Option<String>,
     annotation_lines: Option<usize>,
     points_at: Option<String>,
+    contains: Vec<(String, bool)>,
     operands: Vec<String>,
 }
 
@@ -49,9 +50,10 @@ fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
         message: None,
         annotation_lines: None,
         points_at: None,
+        contains: Vec::new(),
         operands: Vec::new(),
     };
-    let mut iter = args.iter();
+    let mut iter = args.iter().peekable();
     let mut parse_options = true;
     while let Some(raw) = iter.next() {
         let arg = raw.to_string_lossy();
@@ -75,8 +77,30 @@ fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
                         .ok_or_else(|| anyhow!("option `--points-at` requires a revision"))?;
                     options.points_at = Some(value.to_string_lossy().into_owned());
                 }
+                "--contains" | "--no-contains" => {
+                    let invert = arg == "--no-contains";
+                    let commit = match iter.peek().map(|value| value.to_string_lossy().into_owned()) {
+                        Some(value) if !value.starts_with('-') => {
+                            iter.next();
+                            value
+                        }
+                        _ => "HEAD".to_owned(),
+                    };
+                    options.contains.push((commit, invert));
+                    options.list = true;
+                }
                 "--" => parse_options = false,
                 _ => {
+                    if let Some(rest) = arg.strip_prefix("--contains=") {
+                        options.contains.push((if rest.is_empty() { "HEAD".to_owned() } else { rest.to_owned() }, false));
+                        options.list = true;
+                        continue;
+                    }
+                    if let Some(rest) = arg.strip_prefix("--no-contains=") {
+                        options.contains.push((if rest.is_empty() { "HEAD".to_owned() } else { rest.to_owned() }, true));
+                        options.list = true;
+                        continue;
+                    }
                     if let Some(rest) = arg.strip_prefix("--message=") {
                         options.message = Some(rest.to_owned());
                         options.annotate = true;
@@ -150,6 +174,10 @@ fn list_tags(repo: &gix::Repository, options: &Options) -> Result<()> {
         None => None,
     };
     let pattern = options.operands.first();
+    let mut contains_filters = Vec::new();
+    for (spec, invert) in &options.contains {
+        contains_filters.push((resolve_commit(repo, spec)?, *invert));
+    }
     let mut tags: Vec<TagInfo> = collect_tags(repo)?
         .into_iter()
         .filter(|t| pattern.is_none_or(|p| glob_match(p.as_bytes(), t.name.as_bytes())))
@@ -157,6 +185,15 @@ fn list_tags(repo: &gix::Repository, options: &Options) -> Result<()> {
             points_at_commit.is_none_or(|commit| tag_points_at(repo, t.oid, commit))
         })
         .collect();
+    if !contains_filters.is_empty() {
+        let mut kept = Vec::new();
+        for tag in tags {
+            if tag_contains_filters_match(repo, &contains_filters, tag.oid)? {
+                kept.push(tag);
+            }
+        }
+        tags = kept;
+    }
     tags.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut stdout = std::io::stdout().lock();
@@ -185,6 +222,38 @@ fn list_tags(repo: &gix::Repository, options: &Options) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn tag_contains_filters_match(
+    repo: &gix::Repository,
+    filters: &[(gix::ObjectId, bool)],
+    tag_oid: gix::ObjectId,
+) -> Result<bool> {
+    let object = repo.find_object(tag_oid)?;
+    let target = object
+        .peel_to_commit()
+        .with_context(|| format!("tag object {tag_oid} does not peel to a commit"))?;
+    for (filter_commit, invert) in filters {
+        let contains = commit_is_ancestor(repo, *filter_commit, target.id)?;
+        if contains == *invert {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn commit_is_ancestor(repo: &gix::Repository, ancestor: gix::ObjectId, descendant: gix::ObjectId) -> Result<bool> {
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    let walk = repo.rev_walk([descendant]).all()?;
+    for info in walk {
+        let info = info.context("failed to walk commit history")?;
+        if info.id().detach() == ancestor {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn tag_points_at(repo: &gix::Repository, tag_oid: gix::ObjectId, commit: gix::ObjectId) -> bool {
