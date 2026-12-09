@@ -136,6 +136,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "update-ref [-m <reason>] (-d <ref> [<old>] | <ref> <new> [<old>])",
         "Update a reference with an optional old-value check",
     ),
+    (
+        "clean",
+        "clean [-n] [-f] [-d] [-x|-X] [-q] [<pathspec>...]",
+        "Remove untracked files from the working tree",
+    ),
 ];
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -180,6 +185,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "hash-object" => crate::plumbing::run_hashobject(rest),
         "symbolic-ref" => crate::plumbing::run_symbolicref(rest),
         "update-ref" => crate::plumbing::run_updateref(rest),
+        "clean" => crate::clean::run(rest),
         "help" => help(rest),
         "--help" | "-h" => {
             print_usage();

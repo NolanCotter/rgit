@@ -6,6 +6,8 @@ mod branch;
 mod catfile;
 #[path = "../checkout.rs"]
 mod checkout;
+#[path = "../clean.rs"]
+mod clean;
 #[path = "../cherry_pick.rs"]
 mod cherry_pick;
 #[path = "../cli.rs"]

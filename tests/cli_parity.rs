@@ -1578,6 +1578,73 @@ fn reset_paths_match_git() {
 }
 
 #[test]
+fn clean_matches_git() {
+    let pair = Pair::new();
+    pair.both(|repo| {
+        repo.write("tracked.txt", "t\n");
+        repo.write(".gitignore", "ignored/\n*.log\n");
+        repo.git_ok(&["add", "."]);
+        repo.git_ok(&["commit", "-m", "base"]);
+    });
+    let populate = |repo: &TestRepo| {
+        repo.write("untracked.txt", "u\n");
+        repo.write("sub/nested.txt", "n\n");
+        repo.write("ignored/skip.txt", "i\n");
+        repo.write("debug.log", "l\n");
+    };
+
+    // Refuses without -n/-f/-i, with the same message as git.
+    pair.both(populate);
+    let git_err = pair.git.try_git(&["clean"]);
+    let rgit_err = pair.rgit.try_rgit(&["clean"]);
+    assert_failure("git clean (no flags)", &git_err);
+    assert_failure("rgit clean (no flags)", &rgit_err);
+    assert_same(
+        "clean refusal stderr",
+        &common::stderr(&git_err),
+        &common::stderr(&rgit_err),
+    );
+
+    // Dry runs must agree exactly (ignored files are not listed).
+    for args in [
+        &["clean", "-n"][..],
+        &["clean", "-nd"],
+        &["clean", "-n", "sub"],
+        &["clean", "-n", "--", "untracked.txt"],
+    ] {
+        assert_same(
+            &format!("rgit {}", args.join(" ")),
+            &pair.git.git_out(args),
+            &pair.rgit.rgit_out(args),
+        );
+    }
+
+    // Real removal of files only: directories survive.
+    let git_out = pair.git.git_out(&["clean", "-f"]);
+    let rgit_out = pair.rgit.rgit_out(&["clean", "-f"]);
+    assert_same("rgit clean -f", &git_out, &rgit_out);
+    pair.assert_parity("status after clean -f", &["status", "--porcelain"]);
+    assert!(pair.rgit.path_of("sub").is_dir(), "sub/ should survive clean -f");
+
+    // With -d the now-empty directory goes too.
+    pair.both(populate);
+    let git_out = pair.git.git_out(&["clean", "-fd"]);
+    let rgit_out = pair.rgit.rgit_out(&["clean", "-fd"]);
+    assert_same("rgit clean -fd", &git_out, &rgit_out);
+    pair.assert_parity("status after clean -fd", &["status", "--porcelain"]);
+    assert!(!pair.rgit.path_of("sub").exists(), "sub/ should be removed by -d");
+    // Ignored files stay.
+    assert!(pair.rgit.path_of("debug.log").exists());
+    assert!(pair.rgit.path_of("ignored/skip.txt").exists());
+
+    // Quiet removal prints nothing.
+    pair.both(populate);
+    let git_out = pair.git.git_out(&["clean", "-fdq"]);
+    let rgit_out = pair.rgit.rgit_out(&["clean", "-fdq"]);
+    assert_same("rgit clean -fdq", &git_out, &rgit_out);
+}
+
+#[test]
 fn ls_tree_matches_git() {
     let repo = TestRepo::new();
     repo.git_ok(&["init"]);
